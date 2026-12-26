@@ -175,11 +175,20 @@ Stream your PS5 gameplay to any Discord voice channel **while staying in Game Ba
 <details>
 <summary><b>How do I build it myself?</b></summary>
 
-Requires WSL / Linux with [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sdk) and `clang` / `ld.lld`.
+You need Linux or WSL with `clang`, `ld.lld`, CMake, `git` and `python3`. See [DEPENDENCIES.md](DEPENDENCIES.md) for versions.
 
-```bash
-wsl -e bash src/build_payload.sh
-```
+1. Install [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) to `~/ps5-payload-sdk`, or set `PS5_PAYLOAD_SDK` to where it is. Firmware 14.23 and newer needs a version newer than v0.50, built from source.
+2. Build the libraries. You only need to do this once:
+
+   ```bash
+   bash probes/build_dave_test.sh
+   ```
+
+3. Build the payload:
+
+   ```bash
+   bash src/build_payload.sh
+   ```
 
 The unified payload is written to `out/ps5-discord-ng.elf`. To rebuild the embedded Hermes HBC deltas (requires stock `NPXS40036.hbc` dumps), run:
 
@@ -207,8 +216,9 @@ assets/         README banner and on-console screenshots
 
 ## Credits
 
-- **PS5 homebrew community** — [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sdk) and the toolchain this project builds with.
-- **Discord** — open-source [libdave](https://github.com/discord/libdave) (DAVE E2EE protocol) and [mlspp](https://github.com/cisco/mlspp).
+- **PS5 homebrew community** — [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) and the toolchain this project builds with.
+- **Discord** — open-source [libdave](https://github.com/discord/libdave) (DAVE E2EE protocol).
+- **Open-source libraries** — [mlspp](https://github.com/cisco/mlspp), [BoringSSL](https://github.com/google/boringssl), [nlohmann/json](https://github.com/nlohmann/json) and [Opus](https://github.com/xiph/opus). See [DEPENDENCIES.md](DEPENDENCIES.md) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
 - **Ko-fi supporters** — thank you for [supporting development](https://ko-fi.com/geodox). You keep this project going.
 - **Testers** — everyone who tried beta builds on their own console and sent logs in [issues](https://github.com/geodox/ps5-discord-ng/issues) or on [Discord](https://discord.gg/VEAsPEMkYg). Every fix here started with one of your reports.
 
@@ -216,4 +226,4 @@ This is an independent, unofficial community homebrew project. It is not affilia
 
 ## License
 
-Released under the MIT license — see [LICENSE](LICENSE).
+The source code in this repository is under the [MIT License](LICENSE). The released `ps5-discord-ng.elf` includes GPLv3+ code from the PS5 Payload SDK, so the binary is distributed under the [GNU GPL v3](licenses/GPL-3.0.txt). See [DEPENDENCIES.md](DEPENDENCIES.md) for everything it's built with.
