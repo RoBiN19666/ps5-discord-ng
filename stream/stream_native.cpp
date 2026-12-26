@@ -1009,6 +1009,10 @@ void stream_native_end(void) {
         g_video_thread_on = false;
     }
     if (g_swdec) {
+        /* Edge264 requires its delayed frames to be flushed before teardown;
+         * calling free() directly at the end of a stream crashed the host
+         * integration test once the decoder had produced JPEG frames. */
+        edge264_flush(g_swdec);
         edge264_free(&g_swdec);
     }
     audio_close();
