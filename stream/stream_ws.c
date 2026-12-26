@@ -76,7 +76,12 @@ struct stream_ws {
     SSL *ssl;
     pthread_mutex_t wr_mtx;
     int closed;
+    int rd_ssl_err; /* SSL_get_error of the last failed read */
 };
+
+/* Largest message accepted. The gateway READY of an account in many servers is
+ * uncompressed JSON and can be very large. */
+#define WS_MAX_MESSAGE (64ULL * 1024ULL * 1024ULL)
 
 static int ssl_write_all(SSL *ssl, const uint8_t *buf, size_t len) {
     size_t sent = 0;
@@ -95,7 +100,7 @@ static int ssl_write_all(SSL *ssl, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len) {
+static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len, int *out_err) {
     size_t got = 0;
     while (got < len) {
         int n = SSL_read(ssl, buf + got, (int)(len - got));
@@ -105,6 +110,7 @@ static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len) {
                 usleep(1000);
                 continue;
             }
+            if (out_err) *out_err = err;
             return -1;
         }
         got += (size_t)n;
@@ -220,7 +226,7 @@ stream_ws_t *stream_ws_connect(const char *host, uint16_t port, const char *path
     size_t hlen = 0;
     while (hlen + 1 < sizeof(hdr)) {
         uint8_t ch = 0;
-        if (ssl_read_exact(ssl, &ch, 1) != 0) {
+        if (ssl_read_exact(ssl, &ch, 1, NULL) != 0) {
             slog("[ws] EOF during HTTP upgrade on %s\n", host);
             SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
             return NULL;
@@ -308,11 +314,29 @@ int stream_ws_send_binary(stream_ws_t *ws, const uint8_t *data, size_t len) {
     return ws_send_frame(ws, WS_OP_BINARY, data, len);
 }
 
+/* Log why a receive failed: callers only see -1 and close code 0. `size` is the
+ * frame size (0 = not known yet), `have` the message bytes received before it.
+ * Call right after the failure, while errno and the SSL error are still set. */
+static int recv_fail(stream_ws_t *ws, uint8_t *acc, const char *why, uint64_t size, size_t have) {
+    int e = errno;
+    slog("[ws] receive failed: %s (frame %llu B, message so far %llu B, ssl_err=%d, errno=%d)\n",
+         why, (unsigned long long)size, (unsigned long long)have, ws->rd_ssl_err, e);
+    free(acc);
+    return -1;
+}
+
+/* ssl_read_exact that remembers the SSL error for recv_fail. */
+static int ws_read(stream_ws_t *ws, uint8_t *buf, size_t len) {
+    errno = 0;
+    return ssl_read_exact(ws->ssl, buf, len, &ws->rd_ssl_err);
+}
+
 int stream_ws_recv(stream_ws_t *ws, int timeout_ms,
                    uint8_t *out_op, uint8_t **out_buf, size_t *out_len,
                    uint16_t *out_close_code) {
     if (!ws || ws->closed) return -1;
     if (out_close_code) *out_close_code = 0;
+    ws->rd_ssl_err = 0;
 
     uint8_t *acc = NULL;
     size_t acc_len = 0;
@@ -324,25 +348,24 @@ int stream_ws_recv(stream_ws_t *ws, int timeout_ms,
             int pr = poll(&pfd, 1, acc ? 5000 : timeout_ms);
             if (pr == 0) {
                 if (!acc) return 0;
-                free(acc);
-                return -1;
+                errno = 0;
+                return recv_fail(ws, acc, "timed out inside a message", 0, acc_len);
             }
             if (pr < 0) {
                 if (errno == EINTR) continue;
-                free(acc);
-                return -1;
+                return recv_fail(ws, acc, "poll", 0, acc_len);
             }
-            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                free(acc);
-                return -1;
+            /* With POLLIN also set, read on: a close frame with Discord's reason may
+             * be waiting. The read fails by itself once nothing is left. */
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+                errno = 0;
+                return recv_fail(ws, acc, "socket closed", 0, acc_len);
             }
         }
 
         uint8_t b[2];
-        if (ssl_read_exact(ws->ssl, b, 2) != 0) {
-            free(acc);
-            return -1;
-        }
+        if (ws_read(ws, b, 2) != 0)
+            return recv_fail(ws, acc, "connection ended before a frame", 0, acc_len);
         int fin = (b[0] & 0x80) != 0;
         uint8_t op = b[0] & 0x0f;
         int masked = (b[1] & 0x80) != 0;
@@ -350,31 +373,29 @@ int stream_ws_recv(stream_ws_t *ws, int timeout_ms,
 
         if (plen == 126) {
             uint8_t ext[2];
-            if (ssl_read_exact(ws->ssl, ext, 2) != 0) { free(acc); return -1; }
+            if (ws_read(ws, ext, 2) != 0) return recv_fail(ws, acc, "frame length", 0, acc_len);
             plen = ((uint64_t)ext[0] << 8) | ext[1];
         } else if (plen == 127) {
             uint8_t ext[8];
-            if (ssl_read_exact(ws->ssl, ext, 8) != 0) { free(acc); return -1; }
+            if (ws_read(ws, ext, 8) != 0) return recv_fail(ws, acc, "frame length", 0, acc_len);
             plen = 0;
             for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
         }
 
         uint8_t mask[4] = {0};
-        if (masked && ssl_read_exact(ws->ssl, mask, 4) != 0) {
-            free(acc);
-            return -1;
-        }
-        if (plen > (16ULL * 1024ULL * 1024ULL)) {
-            free(acc);
-            return -1;
+        if (masked && ws_read(ws, mask, 4) != 0)
+            return recv_fail(ws, acc, "frame mask", plen, acc_len);
+        if (plen > WS_MAX_MESSAGE || acc_len + plen > WS_MAX_MESSAGE) {
+            errno = 0;
+            return recv_fail(ws, acc, "message too large", plen, acc_len);
         }
 
         uint8_t *payload = malloc((size_t)plen + 1);
-        if (!payload) { free(acc); return -1; }
-        if (plen > 0 && ssl_read_exact(ws->ssl, payload, (size_t)plen) != 0) {
+        if (!payload) return recv_fail(ws, acc, "out of memory", plen, acc_len);
+        if (plen > 0 && ws_read(ws, payload, (size_t)plen) != 0) {
+            int rc = recv_fail(ws, acc, "connection ended inside a frame", plen, acc_len);
             free(payload);
-            free(acc);
-            return -1;
+            return rc;
         }
         if (masked) {
             for (size_t i = 0; i < (size_t)plen; i++) payload[i] ^= mask[i & 3];
@@ -401,17 +422,23 @@ int stream_ws_recv(stream_ws_t *ws, int timeout_ms,
         }
 
         if (op != WS_OP_CONT) msg_op = op;
-        uint8_t *nb = realloc(acc, acc_len + (size_t)plen + 1);
-        if (!nb) {
+        if (!acc) {
+            /* First (usually only) frame: keep its buffer, large messages need no copy. */
+            acc = payload;
+            acc_len = (size_t)plen;
+        } else {
+            uint8_t *nb = realloc(acc, acc_len + (size_t)plen + 1);
+            if (!nb) {
+                int rc = recv_fail(ws, acc, "out of memory", plen, acc_len);
+                free(payload);
+                return rc;
+            }
+            acc = nb;
+            if (plen > 0) memcpy(acc + acc_len, payload, (size_t)plen);
+            acc_len += (size_t)plen;
+            acc[acc_len] = '\0';
             free(payload);
-            free(acc);
-            return -1;
         }
-        acc = nb;
-        if (plen > 0) memcpy(acc + acc_len, payload, (size_t)plen);
-        acc_len += (size_t)plen;
-        acc[acc_len] = '\0';
-        free(payload);
 
         if (fin) {
             *out_op = msg_op;

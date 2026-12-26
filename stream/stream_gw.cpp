@@ -1581,7 +1581,16 @@ static void *main_gw_thread(void *arg) {
             if (rr == 0) continue;
 
             if (op_ws == WS_OP_TEXT) {
-                json msg = json::parse((const char *)buf, (const char *)buf + len, nullptr, false);
+                json msg;
+                try {
+                    msg = json::parse((const char *)buf, (const char *)buf + len, nullptr, false);
+                } catch (const std::bad_alloc &) {
+                    slog("[gw] out of memory parsing a %zu byte message, reconnecting\n", len);
+                    free(buf);
+                    break;
+                }
+                if (msg.is_discarded())
+                    slog("[gw] ignored a %zu byte message that isn't valid JSON\n", len);
                 if (!msg.is_discarded() && msg.contains("op")) {
                     int op = msg["op"].get<int>();
                     if (msg.contains("s") && msg["s"].is_number_integer()) {
@@ -1618,6 +1627,7 @@ static void *main_gw_thread(void *arg) {
                                 }}
                             };
                             ws_send_json(ws, ident);
+                            slog("[gw] HELLO received, sent IDENTIFY\n");
                         }
                         sent_identify = 1;
                         /* First heartbeat after interval * jitter, as the spec asks. */
@@ -1674,7 +1684,7 @@ static void *main_gw_thread(void *arg) {
                             log_redact_secret(uname.c_str());
                             log_redact_secret(uid.c_str());
                             log_redact_secret(sid.c_str());
-                            slog("[gw] READY in_voice=%d\n", !found_cid.empty());
+                            slog("[gw] READY in_voice=%d (%zu bytes)\n", !found_cid.empty(), len);
                         } else if (evt == "READY_SUPPLEMENTAL") {
                             /* With PRIORITIZED_READY_PAYLOAD (capability 32), guild voice
                              * states can arrive here instead of in READY. */
