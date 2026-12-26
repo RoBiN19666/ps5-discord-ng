@@ -1286,7 +1286,7 @@ static void *main_gw_thread(void *arg) {
                         json act = {
                             {"name", std::string(gname)},
                             {"type", 0},
-                            {"details", "Playing on PlayStation 5"},
+                            {"platform", "ps5"},
                             {"timestamps", {{"start", game_start_ms}}}
                         };
                         std::string icon = presence_icon(gtid);
