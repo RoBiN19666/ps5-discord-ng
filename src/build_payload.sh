@@ -5,10 +5,9 @@ ROOT="$(cd "$HERE/.." && pwd)"
 OUT="$ROOT/out"
 STREAM="$ROOT/stream"
 PREFIX="${DAVE_PREFIX:-$HOME/dave-ps5-test/prefix}"
-BUILD="/tmp/ps5-discord-ng-build"
-
-rm -rf "$BUILD"
-mkdir -p "$OUT" "$BUILD"
+BUILD="$(mktemp -d "${TMPDIR:-/tmp}/ps5-discord-ng-build.XXXXXX")"
+trap 'rm -rf "$BUILD"' EXIT
+mkdir -p "$OUT"
 
 export PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK:-$HOME/ps5-payload-sdk}"
 export LLVM_CONFIG="${LLVM_CONFIG:-$HOME/bin/llvm-config}"
@@ -31,13 +30,19 @@ for f in main libressl_dyn vault remote_auth qr_svg setup_http presence hbc_patc
     OBJS+=("$BUILD/$f.o")
 done
 
-for f in stream_log stream_avcap stream_ws stream_dave stream_rtp stream_http discord_ident; do
+for f in stream_log stream_avcap stream_ws stream_dave stream_rtp stream_http stream_mp4 stream_pip stream_jpeg discord_ident; do
     "$CC" $CFLAGS -c "$STREAM/$f.c" -o "$BUILD/$f.o"
     OBJS+=("$BUILD/$f.o")
 done
 
 "$CXX" $CXXFLAGS -c "$STREAM/stream_gw.cpp" -o "$BUILD/stream_gw.o"
 OBJS+=("$BUILD/stream_gw.o")
+
+"$CXX" $CXXFLAGS -c "$STREAM/stream_view.cpp" -o "$BUILD/stream_view.o"
+OBJS+=("$BUILD/stream_view.o")
+
+"$CXX" $CXXFLAGS -c "$STREAM/stream_native.cpp" -o "$BUILD/stream_native.o"
+OBJS+=("$BUILD/stream_native.o")
 
 # Route every SDK kernel read/write entry point through kmem_lock.c (see kmem_lock.h).
 KMEM_WRAP=""
@@ -58,6 +63,7 @@ done
     "$PREFIX/lib/libssl.a" \
     "$PREFIX/lib/libcrypto.a" \
     -lpthread -lkernel_sys \
+    -lSceAudioOut -lSceSysmodule \
     -o "$OUT/ps5-discord-ng.elf"
 
 strip --strip-debug "$OUT/ps5-discord-ng.elf"

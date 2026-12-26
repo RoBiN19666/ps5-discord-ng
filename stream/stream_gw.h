@@ -85,12 +85,59 @@ void stream_gw_set_daemon_bridge(int dd_pid, uint64_t dd_cave);
  * Allocates a NUL-terminated buffer into *out (caller frees with free()) and returns
  * its byte length (excluding NUL), or -1 on error. */
 int stream_gw_get_channels_json_alloc(char **out);
+/* Refresh guild voice channels and DM/group-DM call targets from Discord's
+ * REST API (used by the web panel when its own gateway is disconnected). */
+int stream_gw_refresh_channels(void);
 
 /* Queue a native PS5 Discord voice channel join/leave (polled by ShellUI Hermes hook). */
 uint32_t stream_gw_request_vc_join(const char *guild_id, const char *channel_id);
 uint32_t stream_gw_request_vc_leave(void);
 int stream_gw_get_vc_cmd_json(char *out, size_t cap);
 void stream_gw_ack_vc_cmd(uint32_t seq, int ok, const char *err);
+
+/* ---- Watching other users' Go Live streams (web viewer) ---- */
+
+typedef struct stream_watch_creds {
+    int state; /* 0 none, 1 waiting for Discord, 2 ready, 3 ended, 4 error */
+    char key[160];
+    char streamer_id[32];
+    char self_user_id[32];
+    char session_id[64];
+    char rtc_server_id[32];
+    char rtc_channel_id[32];
+    char endpoint[160];
+    char token[160];
+    char error[160];
+} stream_watch_creds_t;
+
+/* Ask Discord to watch stream_key (OP 20). Returns 0 if the request was
+ * queued, -2 while an old watch is being cancelled (retry), or -1 if watching
+ * is not possible (for example, the console is not in a voice channel).  The
+ * voice reply is exposed by stream_gw_watch_get(). */
+int stream_gw_watch_begin(const char *stream_key);
+
+/* Stop watching and send OP 19 for the watched stream. */
+void stream_gw_watch_cancel(void);
+
+/* Snapshot the current watch request. */
+int stream_gw_watch_get(stream_watch_creds_t *out);
+
+/* Active streams discovered from voice-state self_stream flags (JSON object).
+ * Allocates a NUL-terminated buffer into *out (caller frees with free()) and
+ * returns its byte length, or -1 on error. */
+int stream_gw_get_streams_json_alloc(char **out);
+
+/* Set when Discord rejects the saved token with close code 4004.  The watcher
+ * consumes it and switches back to the QR sign-in page without needing a
+ * restart or a persistent reauth flag. */
+int stream_gw_take_reauth(void);
+
+/* Display name for a stream key (0 on success). */
+int stream_gw_get_stream_name(const char *stream_key, char *out, size_t cap);
+
+/* JSON array of streamer names currently live in the user's voice channel
+ * (used by the on-console voice overlay). Caller frees with free(). */
+int stream_gw_get_live_names_json_alloc(char **out);
 
 /* Recent voice-channel / DM messages for the in-game overlay (JSON array). */
 int stream_gw_get_chat_toasts_json(char *out, size_t cap);

@@ -45,6 +45,7 @@ header{display:flex;align-items:center;justify-content:space-between;gap:12px;ma
 .field{margin-top:16px}
 .field label.lbl{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
 select{width:100%;appearance:none;-webkit-appearance:none;background:var(--raised) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%23a3a7ae' stroke-width='1.6'/%3E%3C/svg%3E") no-repeat right 14px center;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:11px 38px 11px 12px;font:inherit;font-size:14px}
+input[type=range]{width:100%;accent-color:var(--accent)}
 select:focus,button:focus-visible,.switch input:focus-visible+i{outline:2px solid var(--accent);outline-offset:2px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:10px;padding:12px 16px;font:inherit;font-weight:600;font-size:15px;cursor:pointer;transition:background .15s,opacity .15s,transform .05s}
 .btn:active{transform:translateY(1px)}
@@ -66,6 +67,15 @@ select:focus,button:focus-visible,.switch input:focus-visible+i{outline:2px soli
 .channel svg{flex:none;color:var(--muted)}
 .channel b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hint{margin-top:10px;font-size:13px;color:var(--warn)}
+.stream{display:flex;align-items:center;gap:10px;padding:10px;border-radius:11px;background:var(--raised);border:1px solid var(--line);margin-bottom:8px}
+.stream .av{width:36px;height:36px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;font-weight:700;flex:none}
+.stream .meta{flex:1;min-width:0}
+.stream .nm{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stream .sub{font-size:12px;color:var(--muted);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;letter-spacing:.04em;color:#ffb3b5;background:rgba(242,63,67,.15);border:1px solid rgba(242,63,67,.4);border-radius:99px;padding:2px 8px}
+.badge:before{content:"";width:6px;height:6px;border-radius:50%;background:var(--live)}
+.btn-sm{padding:9px 14px;font-size:13px;border-radius:9px}
+.livelist{margin-top:8px;font-size:12px;color:var(--muted);line-height:1.5}
 .corners{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px}
 .corner{position:relative;height:54px;border-radius:10px;border:1px solid var(--line);background:var(--raised);cursor:pointer;color:var(--muted);font:inherit;font-size:12px}
 .corner:before{content:"";position:absolute;width:22px;height:12px;border-radius:3px;background:var(--faint)}
@@ -137,10 +147,12 @@ footer a:hover,.link:hover{color:var(--text)}
         <option value="1">720p · 60 fps · 8 Mbps</option>
         <option value="2">1080p · 30 fps · 8 Mbps</option>
         <option value="3">1080p · 60 fps · 10 Mbps</option>
+        <option value="7">1440p · 30 fps · 10 Mbps (high ban risk)</option>
         <option value="5">1440p · 60 fps · 15 Mbps (high ban risk)</option>
-        <option value="6">4K · 60 fps · 20 Mbps (high ban risk)</option>
+        <option value="8">4K · 30 fps · 15 Mbps (very high ban risk)</option>
+        <option value="6">4K · 60 fps · 20 Mbps (very high ban risk)</option>
       </select>
-      <div class="hint hidden" id="hiResWarn" style="color:var(--warn)">Warning: 1440p and 4K streaming is very risky and can result in a Discord account ban. Also incompatible with active Remote Play.</div>
+<div class="hint hidden" id="hiResWarn" style="color:var(--warn)">Warning: 1440p streams have a <b>high</b> ban risk; 4K streams have a <b>very high</b> ban risk. Discord does not officially support these stream parameters, and use can result in an account ban. Both are incompatible with active Remote Play and may cause capture/encoder load spikes.</div>
     </div>
     <label class="toggle" style="margin-top:6px">
       <div><div class="t">Stream Home screen</div><div class="d">Show the PS5 menus when no game is running. No audio on Home.</div></div>
@@ -167,9 +179,29 @@ footer a:hover,.link:hover{color:var(--text)}
       <div><div class="t">Include voice chat in video clips</div><div class="d">Record Discord friends' voices in PS5 video clips. Rejoin voice after changing (may echo friends during Go Live).</div></div>
       <span class="switch"><input type="checkbox" id="voiceClips"><i></i></span>
     </label>
-    <div class="hint hidden" id="vcHint">To activate the Go Live button and web voice controls without signing out, reload the PS5 UI (running games stay open).
+    <div class="hint hidden" id="vcHint">Reload the PS5 UI, then open the Discord <b>Voice Chat</b> action-card panel on the PS5 (the mute/deafen/Go Live panel) to activate Go Live and web voice controls. Running games stay open.
       <div style="margin-top:8px"><button class="btn btn-quiet" id="btnReloadUi" style="padding:8px 14px;font-size:13px">Reload PS5 UI</button></div>
     </div>
+  </section>
+
+  <section class="card">
+    <h2>Direct &amp; group calls</h2>
+    <div class="muted">Join an ongoing direct or group call, or start a new one. Starting a call rings the other person or group.</div>
+    <div class="row" style="margin-top:10px">
+      <select id="dmSel" aria-label="Direct or group call"><option value="">Loading chats…</option></select>
+      <button class="btn btn-primary" id="btnDmJoin" disabled>Join / Start</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn btn-quiet" id="btnRefreshChats" style="padding:8px 14px;font-size:13px">Refresh chats</button>
+    </div>
+    <div class="hint hidden" id="dmHint">Web dialing is waiting for the PS5 Discord Voice Chat bridge. Open the <b>Voice Chat</b> action-card panel on the PS5 (the mute/deafen/Go Live panel), or press <b>Reload PS5 UI</b> in the Voice channel card above; then this button becomes clickable.</div>
+  </section>
+
+  <section class="card">
+    <h2>Watch streams</h2>
+    <div class="muted" id="watchHint">Join a voice channel or call to watch friends' streams.</div>
+    <div id="streamList" style="margin-top:10px"></div>
+    <div class="livelist hidden" id="otherLive"></div>
   </section>
 
   <section class="card">
@@ -196,6 +228,36 @@ footer a:hover,.link:hover{color:var(--text)}
           <button class="corner" data-pos="bottomRight" aria-pressed="false"><span>Bottom right</span></button>
         </div>
       </div>
+      <label class="toggle">
+        <div><div class="t">Show stream PiP</div><div class="d">Show the picture sent from the viewer page in the corner below.</div></div>
+        <span class="switch"><input type="checkbox" id="ovPip"><i></i></span>
+      </label>
+      <div class="field" style="margin-top:14px">
+        <span class="lbl" style="display:block;font-size:13px;color:var(--muted);margin-bottom:6px">Stream PiP corner</span>
+        <div class="corners" id="pipCorners">
+          <button class="corner" data-pos="topLeft" aria-pressed="false"><span>Top left</span></button>
+          <button class="corner" data-pos="topRight" aria-pressed="false"><span>Top right</span></button>
+          <button class="corner" data-pos="bottomLeft" aria-pressed="false"><span>Bottom left</span></button>
+          <button class="corner" data-pos="bottomRight" aria-pressed="true"><span>Bottom right</span></button>
+        </div>
+        <div class="muted" style="font-size:12px;margin-top:6px">The picture sent from the viewer page appears in this corner on the PS5 screen.</div>
+      </div>
+      <div class="field">
+        <label class="lbl" for="pipSize">Stream PiP size</label>
+        <select id="pipSize">
+          <option value="small">Small · 320×180</option>
+          <option value="medium" selected>Medium · 480×270</option>
+          <option value="large">Large · 640×360</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="lbl" for="streamVol">Stream volume <span id="streamVolVal">80%</span></label>
+        <input type="range" id="streamVol" min="0" max="100" step="1" value="80">
+      </div>
+      <label class="toggle">
+        <div><div class="t">Mute stream</div><div class="d">Mute the audio in the browser viewer.</div></div>
+        <span class="switch"><input type="checkbox" id="streamMuted"><i></i></span>
+      </label>
     </div>
     <div class="muted hidden" id="ovNone">The voice overlay isn't available on this firmware.</div>
   </section>
@@ -216,15 +278,19 @@ footer a:hover,.link:hover{color:var(--text)}
   <footer>
     <span>ps5-discord-ng @VERSION@</span>
     <div class="links">
+      <button class="link" id="btnReloadUiBottom">Reload PS5 UI</button>
       <a href="/api/log">Download log</a>
+      <a href="/api/log?prev=1">Download previous log</a>
       <button class="link danger" id="btnOut">Sign out</button>
     </div>
   </footer>
 </div>
 <script>
 const $ = id => document.getElementById(id);
-const PRESETS = [[1280,720,30,5000000],[1280,720,60,8000000],[1920,1080,30,8000000],[1920,1080,60,10000000],[1280,720,30,2500000],[2560,1440,60,15000000],[3840,2160,60,20000000]];
-let guilds = [], chLoaded = false, vcReady = false, last = null, inited = false, ovPos = 'topRight';
+const PRESETS = [[1280,720,30,5000000],[1280,720,60,8000000],[1920,1080,30,8000000],[1920,1080,60,10000000],[1280,720,30,2500000],[2560,1440,60,15000000],[3840,2160,60,20000000],[2560,1440,30,10000000],[3840,2160,30,15000000]];
+let guilds = [], dms = [], chLoaded = false, channelsBusy = false, vcReady = false, last = null, inited = false, ovPos = 'topRight';
+let lastStreamsSig = '';
+let pipPos = 'bottomRight';
 
 const post = url => fetch(url, {method:'POST'}).catch(() => {});
 
@@ -235,6 +301,11 @@ function setState(cls, title, sub) {
 }
 
 function channelName(s) {
+  if (!s.guild_id) {
+    const dm = dms.find(x => x.id === s.channel_id);
+    if (dm) return (dm.type === 3 ? 'Group · ' : 'DM · ') + dm.name;
+    return 'Voice call';
+  }
   for (const g of guilds) {
     const ch = g.channels.find(c => c.id === s.channel_id);
     if (ch) return g.name + ' · ' + ch.name;
@@ -242,12 +313,87 @@ function channelName(s) {
   return 'Voice channel';
 }
 
+function channelLabel(gid, cid) {
+  if (!gid) {
+    const dm = dms.find(x => x.id === cid);
+    if (dm) return dm.name;
+  }
+  for (const g of guilds) {
+    if (gid && g.id !== gid) continue;
+    const ch = g.channels.find(c => c.id === cid);
+    if (ch) return ch.name;
+  }
+  return '';
+}
+
+function renderStreams(d) {
+  const cur = (d.streams || []).filter(s => s.current);
+  const other = (d.streams || []).filter(s => !s.current);
+  const sig = JSON.stringify([d.in_voice, cur.map(s => [s.key, s.name]),
+    other.map(s => [s.key, s.name, channelLabel(s.guild_id, s.channel_id)])]);
+  if (sig === lastStreamsSig) return;
+  lastStreamsSig = sig;
+
+  $('watchHint').textContent = !d.in_voice
+    ? "Join a voice channel or call to watch friends' streams."
+    : (cur.length ? 'Live in your voice channel or call:' : 'Nobody is live in your voice channel or call right now.');
+  const list = $('streamList');
+  list.innerHTML = '';
+  for (const s of cur) {
+    const row = document.createElement('div');
+    row.className = 'stream';
+    const av = document.createElement('div');
+    av.className = 'av';
+    av.textContent = ((s.name || '?').trim().charAt(0) || '?').toUpperCase();
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = s.name || 'Discord user';
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = 'Go Live';
+    meta.append(nm, sub);
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = 'LIVE';
+    const a = document.createElement('a');
+    a.className = 'btn btn-primary btn-sm';
+    a.href = '/watch?key=' + encodeURIComponent(s.key);
+    a.textContent = 'Watch';
+    row.append(av, meta, badge, a);
+    list.append(row);
+  }
+
+  const o = $('otherLive');
+  if (other.length) {
+    const parts = other.map(s => {
+      const ch = channelLabel(s.guild_id, s.channel_id);
+      return s.name + (ch ? ' in ' + ch : '');
+    });
+              o.textContent = 'Also live: ' + parts.join(', ') + '. Join their voice channel or call to watch.';
+    o.classList.remove('hidden');
+  } else {
+    o.textContent = '';
+    o.classList.add('hidden');
+  }
+}
+
+async function loadStreams() {
+  try {
+    const r = await fetch('/api/watch/streams');
+    if (!r.ok) return;
+    renderStreams(await r.json());
+  } catch (e) {}
+}
+
 function render(s) {
   last = s;
-  const name = s.gw_connected ? s.username : 'Connecting…';
+  const ready = s.gw_connected && !!s.username;
+  const name = ready ? s.username : 'Connecting…';
   $('user').textContent = name;
-  $('avatar').textContent = s.gw_connected && s.username ? s.username[0].toUpperCase() : '?';
-  $('dUser').textContent = s.gw_connected ? s.username + ' (' + s.user_id + ')' : '–';
+  $('avatar').textContent = ready ? s.username[0].toUpperCase() : '?';
+  $('dUser').textContent = ready ? s.username + ' (' + s.user_id + ')' : '–';
 
   if (!inited) {
     inited = true;
@@ -259,11 +405,11 @@ function render(s) {
     if (typeof s.voice_clips === 'boolean') $('voiceClips').checked = s.voice_clips;
     if (document.activeElement !== $('preset') && s.preset >= 0 && s.preset < PRESETS.length) $('preset').value = String(s.preset);
   }
-  if (s.gw_connected && !chLoaded) loadChannels();
+  if (!chLoaded && !channelsBusy) loadChannels();
 
   const game = s.game_title || (s.in_voice ? 'No game running' : '');
   const busy = s.state === 'live' || s.state === 'connecting';
-  if (!s.gw_connected) setState('idle', 'Connecting to Discord…', 'This can take a few seconds');
+  if (!ready) setState('idle', 'Connecting to Discord…', 'This can take a few seconds');
   else if (s.state === 'live' && s.paused) setState('paused', 'Paused', 'Launch a game to resume streaming');
   else if (s.state === 'live') setState('live', 'Live', game || 'Streaming');
   else if (s.state === 'connecting') setState('connecting', 'Going live…', game || 'Connecting to Discord');
@@ -292,10 +438,12 @@ function render(s) {
   $('voice').textContent = s.in_voice ? channelName(s) : 'Not in a voice channel';
   vcReady = !!s.vc_bridge_ready;
   $('vcHint').classList.toggle('hidden', vcReady || !s.gw_connected);
+  $('dmHint').classList.toggle('hidden', vcReady);
   $('btnJoin').classList.toggle('hidden', !!s.in_voice);
-  $('btnLeave').classList.toggle('hidden', !s.in_voice);
+  $('btnLeave').classList.toggle('hidden', !vcReady);
   $('btnJoin').disabled = !vcReady || !$('chanSel').value;
-  $('btnLeave').disabled = !vcReady || !s.in_voice;
+  $('btnLeave').disabled = !vcReady;
+  $('btnDmJoin').disabled = !vcReady || !$('dmSel').value;
 
   const e = $('err');
   e.textContent = s.last_error || '';
@@ -319,24 +467,35 @@ async function refresh() {
   } catch (x) {
     setState('error', "Can't reach your PS5", 'Check that the payload is still running');
   }
+  loadStreams();
 }
 
-async function loadChannels() {
+async function loadChannels(force) {
+  if (channelsBusy) return;
+  channelsBusy = true;
+  let d = null;
   try {
-    const r = await fetch('/api/channels');
-    if (!r.ok) return;
-    const d = await r.json();
-    guilds = d.guilds || [];
-    const gs = $('guildSel'), cur = gs.value;
-    gs.innerHTML = '';
-    if (!guilds.length) { gs.innerHTML = "<option value=''>No servers with voice channels</option>"; return; }
+    const r = await fetch('/api/channels' + (force ? '?refresh=1' : ''), {cache:'no-store'});
+    if (r.ok) d = await r.json();
+  } catch (e) {}
+  if (!d) { channelsBusy = false; return; }
+  guilds = d.guilds || [];
+  dms = d.dms || [];
+  const gs = $('guildSel'), cur = gs.value;
+  gs.innerHTML = '';
+  if (!guilds.length) {
+    gs.innerHTML = "<option value=''>No servers with voice channels</option>";
+  } else {
     for (const g of guilds) { const o = document.createElement('option'); o.value = g.id; o.textContent = g.name; gs.appendChild(o); }
     if (cur && guilds.some(g => g.id === cur)) gs.value = cur;
     else if (last && last.guild_id && guilds.some(g => g.id === last.guild_id)) gs.value = last.guild_id;
-    chLoaded = true;
-    fillChannels();
-    if (last) render(last);
-  } catch (e) {}
+  }
+  fillChannels();
+  fillDms();
+  chLoaded = true;
+  if (last) render(last);
+  channelsBusy = false;
+  if (!force && !guilds.length && !dms.length) return loadChannels(true);
 }
 
 function fillChannels() {
@@ -353,6 +512,32 @@ function fillChannels() {
   $('btnJoin').disabled = !vcReady;
 }
 
+function fillDms() {
+  const ds = $('dmSel'), cur = ds.value;
+  ds.innerHTML = '';
+  function addGroup(label, arr) {
+    if (!arr.length) return;
+    const grp = document.createElement('optgroup');
+    grp.label = label;
+    for (const d of arr) {
+      const o = document.createElement('option');
+      o.value = d.id;
+      o.textContent = d.name;
+      grp.appendChild(o);
+    }
+    ds.appendChild(grp);
+  }
+  addGroup('Personal calls', dms.filter(d => d.type === 1));
+  addGroup('Group calls', dms.filter(d => d.type === 3));
+  if (!dms.length) {
+    ds.innerHTML = "<option value=''>No direct or group chats</option>";
+    $('btnDmJoin').disabled = true;
+    return;
+  }
+  if (cur && dms.some(d => d.id === cur)) ds.value = cur;
+  $('btnDmJoin').disabled = !vcReady || !ds.value;
+}
+
 async function loadOverlay() {
   try {
     const r = await fetch('/api/overlay');
@@ -362,18 +547,34 @@ async function loadOverlay() {
     $('ovEn').checked = !!o.enabled;
     $('ovSelf').checked = !!o.show_self;
     $('ovChat').checked = o.chat_toasts !== false;
+    $('ovPip').checked = o.pip_enabled !== false;
     if (o.pos) setCorner(o.pos);
+    if (o.pip_pos) setPipCorner(o.pip_pos);
+    $('pipSize').value = o.pip_size || 'medium';
+    const vol = (typeof o.volume === 'number') ? o.volume : 80;
+    $('streamVol').value = vol;
+    $('streamVolVal').textContent = vol + '%';
+    $('streamMuted').checked = !!o.muted;
   } catch (e) {}
 }
 
 function setCorner(pos) {
   ovPos = pos;
-  for (const c of document.querySelectorAll('.corner')) c.setAttribute('aria-pressed', c.dataset.pos === pos ? 'true' : 'false');
+  for (const c of document.querySelectorAll('#corners .corner')) c.setAttribute('aria-pressed', c.dataset.pos === pos ? 'true' : 'false');
+}
+
+function setPipCorner(pos) {
+  pipPos = pos;
+  for (const c of document.querySelectorAll('#pipCorners .corner')) c.setAttribute('aria-pressed', c.dataset.pos === pos ? 'true' : 'false');
 }
 
 function saveOverlay() {
   post('/api/overlay?enabled=' + ($('ovEn').checked ? 1 : 0) + '&self=' + ($('ovSelf').checked ? 1 : 0) +
-       '&chat=' + ($('ovChat').checked ? 1 : 0) + '&pos=' + encodeURIComponent(ovPos));
+       '&chat=' + ($('ovChat').checked ? 1 : 0) + '&pos=' + encodeURIComponent(ovPos) +
+       '&pip_enabled=' + ($('ovPip').checked ? 1 : 0) +
+       '&pip_pos=' + encodeURIComponent(pipPos) + '&pip_size=' + encodeURIComponent($('pipSize').value) +
+       '&volume=' + encodeURIComponent($('streamVol').value) +
+       '&muted=' + ($('streamMuted').checked ? 1 : 0));
 }
 
 $('btnLive').onclick = async () => {
@@ -397,8 +598,15 @@ $('btnJoin').onclick = async () => {
   refresh();
 };
 $('btnLeave').onclick = async () => { await post('/api/vc/leave'); refresh(); };
-$('btnReloadUi').onclick = async () => {
-  const b = $('btnReloadUi');
+$('dmSel').onchange = () => { $('btnDmJoin').disabled = !vcReady || !$('dmSel').value; };
+$('btnDmJoin').onclick = async () => {
+  const c = $('dmSel').value;
+  if (!c) return;
+  await post('/api/vc/join?guild=&channel=' + encodeURIComponent(c));
+  refresh();
+};
+$('btnRefreshChats').onclick = () => loadChannels(true);
+async function reloadShellUi(b) {
   b.disabled = true; b.textContent = 'Reloading…';
   try {
     const r = await fetch('/api/reload_shellui', {method:'POST', headers:{'X-DNG-Action':'reload_shellui'}});
@@ -406,9 +614,16 @@ $('btnReloadUi').onclick = async () => {
     if (!d.ok) alert(d.message || 'Reload failed.');
   } catch (e) {}
   setTimeout(() => { b.disabled = false; b.textContent = 'Reload PS5 UI'; refresh(); }, 6000);
-};
-for (const id of ['ovEn', 'ovSelf', 'ovChat']) $(id).onchange = saveOverlay;
-for (const c of document.querySelectorAll('.corner')) c.onclick = () => { setCorner(c.dataset.pos); saveOverlay(); };
+}
+$('btnReloadUi').onclick = () => reloadShellUi($('btnReloadUi'));
+$('btnReloadUiBottom').onclick = () => reloadShellUi($('btnReloadUiBottom'));
+for (const id of ['ovEn', 'ovSelf', 'ovChat', 'ovPip']) $(id).onchange = saveOverlay;
+for (const c of document.querySelectorAll('#corners .corner')) c.onclick = () => { setCorner(c.dataset.pos); saveOverlay(); };
+for (const c of document.querySelectorAll('#pipCorners .corner')) c.onclick = () => { setPipCorner(c.dataset.pos); saveOverlay(); };
+$('pipSize').onchange = saveOverlay;
+$('streamVol').oninput = () => { $('streamVolVal').textContent = $('streamVol').value + '%'; };
+$('streamVol').onchange = saveOverlay;
+$('streamMuted').onchange = saveOverlay;
 
 $('btnOut').onclick = async () => {
   if (!confirm('Sign out of Discord on this PS5?\n\nYou will be taken back to the sign-in page.')) return;
@@ -429,6 +644,16 @@ $('btnOut').onclick = async () => {
 const timer = setInterval(refresh, 1500);
 refresh();
 loadOverlay();
+loadChannels();
+/* If the payload switches to the one-shot QR sign-in page after a revoked
+ * token, the normal status endpoint disappears; this notices the setup server
+ * and reloads the tab into the QR page. */
+setInterval(async () => {
+  try {
+    const r = await fetch('/api/qr/status', {cache:'no-store'});
+    if (r.ok) { clearInterval(timer); location.reload(); }
+  } catch (e) {}
+}, 2000);
 </script>
 </body>
 </html>

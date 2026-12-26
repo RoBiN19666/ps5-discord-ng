@@ -1,19 +1,28 @@
 #include "stream_http.h"
 #include "stream_gw.h"
+#include "stream_native.h"
+#include "stream_pip.h"
+#include "stream_view.h"
 #include "stream_log.h"
 #include "update_check.h"
 #include "version.h"
 #include "web_panel.h"
+#include "web_watch.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 static const char *state_str(stream_state_t s) {
     switch (s) {
@@ -31,6 +40,11 @@ static int g_ov_enabled = 1;
 static int g_ov_show_self = 1;
 static int g_ov_chat = 1;
 static char g_ov_pos[16] = "topRight";
+static char g_pip_pos[16] = "bottomRight";
+static char g_pip_size[16] = "medium";
+static int g_pip_enabled = 1;
+static int g_stream_volume = 80;
+static int g_stream_muted = 0;
 
 static void ov_load_cfg(void) {
     if (g_ov_loaded) return;
@@ -39,7 +53,12 @@ static void ov_load_cfg(void) {
     if (!fp) return;
     int en = 1, sl = 1, ch = 1;
     char pos[16] = "topRight";
-    int n = fscanf(fp, "%d %d %15s %d", &en, &sl, pos, &ch);
+    char ppos[16] = "";
+    char psize[16] = "";
+    int pipEn = 1;
+    int vol = 80, mute = 0;
+    int n = fscanf(fp, "%d %d %15s %d %15s %15s %d %d %d",
+                   &en, &sl, pos, &ch, ppos, psize, &pipEn, &vol, &mute);
     if (n >= 2) {
         g_ov_enabled = en ? 1 : 0;
         g_ov_show_self = sl ? 1 : 0;
@@ -48,6 +67,17 @@ static void ov_load_cfg(void) {
             strcmp(pos, "bottomRight") == 0 || strcmp(pos, "bottomLeft") == 0) {
             snprintf(g_ov_pos, sizeof(g_ov_pos), "%s", pos);
         }
+        if (n >= 5 && (strcmp(ppos, "topRight") == 0 || strcmp(ppos, "topLeft") == 0 ||
+                       strcmp(ppos, "bottomRight") == 0 || strcmp(ppos, "bottomLeft") == 0)) {
+            snprintf(g_pip_pos, sizeof(g_pip_pos), "%s", ppos);
+        }
+        if (n >= 6 && (strcmp(psize, "small") == 0 || strcmp(psize, "medium") == 0 ||
+                       strcmp(psize, "large") == 0)) {
+            snprintf(g_pip_size, sizeof(g_pip_size), "%s", psize);
+        }
+        if (n >= 7) g_pip_enabled = pipEn ? 1 : 0;
+        if (n >= 8) g_stream_volume = vol < 0 ? 0 : (vol > 100 ? 100 : vol);
+        if (n >= 9) g_stream_muted = mute ? 1 : 0;
     }
     fclose(fp);
 }
@@ -55,8 +85,24 @@ static void ov_load_cfg(void) {
 static void ov_save_cfg(void) {
     FILE *fp = fopen("/data/discord-ng/overlay.cfg", "w");
     if (!fp) return;
-    fprintf(fp, "%d %d %s %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos, g_ov_chat);
+    fprintf(fp, "%d %d %s %d %s %s %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
+            g_ov_chat, g_pip_pos, g_pip_size, g_pip_enabled, g_stream_volume, g_stream_muted);
     fclose(fp);
+}
+
+int stream_http_stream_volume(void) {
+    ov_load_cfg();
+    return g_stream_volume;
+}
+
+int stream_http_stream_muted(void) {
+    ov_load_cfg();
+    return g_stream_muted;
+}
+
+int stream_http_pip_enabled(void) {
+    ov_load_cfg();
+    return g_pip_enabled;
 }
 
 #define HOME_STREAM_CFG "/data/discord-ng/home_stream.cfg"
@@ -93,7 +139,26 @@ static void voice_clips_save_cfg(int on) {
     fclose(fp);
 }
 
+static int http_send_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        return 0;
+    }
+    return 1;
+}
+
 static void send_http(int fd, int code, const char *ctype, const char *body, size_t blen) {
+    const char *reason = "Bad Request";
+    if (code == 200) reason = "OK";
+    else if (code == 204) reason = "No Content";
+    else if (code == 404) reason = "Not Found";
+    else if (code == 409) reason = "Conflict";
+    else if (code == 500) reason = "Internal Server Error";
+    else if (code == 503) reason = "Service Unavailable";
     char hdr[320];
     int hlen = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
@@ -102,9 +167,12 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Connection: close\r\n\r\n",
-        code, code == 200 ? "OK" : (code == 204 ? "No Content" : "Bad Request"), ctype, blen);
-    send(fd, hdr, (size_t)hlen, 0);
-    if (blen > 0) send(fd, body, blen, 0);
+        code, reason, ctype, blen);
+    if (hlen > 0) {
+        if ((size_t)hlen >= sizeof(hdr)) hlen = (int)sizeof(hdr) - 1;
+        if (!http_send_all(fd, hdr, (size_t)hlen)) return;
+    }
+    if (blen > 0) http_send_all(fd, body, blen);
 }
 
 static int g_preset_idx = 3; /* default: 3 = 1080p60 */
@@ -116,15 +184,52 @@ static const struct { uint32_t w, h, fps, bps; } G_PRESETS[] = {
     { 1280,  720, 30,  2500000 },
     { 2560, 1440, 60, 15000000 },
     { 3840, 2160, 60, 20000000 },
+    { 2560, 1440, 30, 10000000 },
+    { 3840, 2160, 30, 15000000 },
 };
 #define N_PRESETS ((int)(sizeof(G_PRESETS) / sizeof(G_PRESETS[0])))
 
+#define QUALITY_CFG "/data/discord-ng/quality.cfg"
+
+static void quality_load_cfg(void) {
+    FILE *fp = fopen(QUALITY_CFG, "r");
+    if (!fp) return;
+    int p = 3;
+    if (fscanf(fp, "%d", &p) == 1 && p >= 0 && p < N_PRESETS) {
+        g_preset_idx = p;
+        slog("[http] stream quality preset loaded: %d\n", g_preset_idx);
+    }
+    fclose(fp);
+}
+
+static void quality_save_cfg(void) {
+    FILE *fp = fopen(QUALITY_CFG, "w");
+    if (!fp) return;
+    fprintf(fp, "%d\n", g_preset_idx);
+    fclose(fp);
+}
+
+/* Find `key=` at the start of a query parameter, never inside another name
+ * (so "enabled=" cannot match "pip_enabled="). */
+static const char *qparam_value(const char *path, const char *key) {
+    size_t klen = strlen(key);
+    const char *q = strchr(path, '?');
+    if (!q) return NULL;
+    const char *p = q + 1;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t flen = amp ? (size_t)(amp - p) : strlen(p);
+        if (flen > klen && p[klen] == '=' && !strncmp(p, key, klen))
+            return p + klen + 1;
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return NULL;
+}
+
 static uint32_t parse_qparam(const char *path, const char *key, uint32_t def) {
-    char pat[32];
-    snprintf(pat, sizeof(pat), "%s=", key);
-    const char *p = strstr(path, pat);
+    const char *p = qparam_value(path, key);
     if (!p) return def;
-    p += strlen(pat);
     char *end = NULL;
     uint32_t v = (uint32_t)strtoul(p, &end, 10);
     return (end != p) ? v : def;
@@ -132,11 +237,8 @@ static uint32_t parse_qparam(const char *path, const char *key, uint32_t def) {
 
 static void parse_qstr(const char *path, const char *key, char *out, size_t cap) {
     out[0] = '\0';
-    char pat[32];
-    snprintf(pat, sizeof(pat), "%s=", key);
-    const char *p = strstr(path, pat);
+    const char *p = qparam_value(path, key);
     if (!p) return;
-    p += strlen(pat);
     size_t n = 0;
     while (*p && *p != '&' && *p != ' ' && n + 1 < cap) {
         if (*p == '%' && p[1] && p[2]) {
@@ -158,15 +260,61 @@ void stream_http_set_logout_handler(stream_http_logout_fn fn) { g_logout_fn = fn
 void stream_http_set_reload_ui_handler(stream_http_logout_fn fn) { g_reload_ui_fn = fn; }
 
 static void handle_client(int cfd) {
-    char req[2048];
+    char req[4096];
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
+    ssize_t n = 0;
+    while ((size_t)n < sizeof(req) - 1) {
+        ssize_t r = recv(cfd, req + n, sizeof(req) - 1 - (size_t)n, 0);
+        if (r <= 0) break;
+        n += r;
+        req[n] = '\0';
+        if (strstr(req, "\r\n\r\n")) break;
+    }
     if (n <= 0) { close(cfd); return; }
     req[n] = '\0';
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
+
+    /* The browser PiP relay uploads a whole JPEG body, unlike the other
+     * small control requests. Read Content-Length bytes before routing. */
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/pip/upload") == 0) {
+        char *hend = strstr(req, "\r\n\r\n");
+        if (!hend) {
+            send_http(cfd, 400, "application/json", "{\"ok\":false}", 12);
+            close(cfd);
+            return;
+        }
+        size_t header_len = (size_t)(hend - req) + 4;
+        const char *clp = strcasestr(req, "\r\nContent-Length:");
+        long clen = clp ? strtol(clp + strlen("\r\nContent-Length:"), NULL, 10) : -1;
+        if (clen <= 0 || clen > 512L * 1024L || header_len > (size_t)n) {
+            send_http(cfd, 400, "application/json", "{\"ok\":false}", 12);
+            close(cfd);
+            return;
+        }
+        uint8_t *body = (uint8_t *)malloc((size_t)clen);
+        if (!body) {
+            send_http(cfd, 500, "application/json", "{\"ok\":false}", 12);
+            close(cfd);
+            return;
+        }
+        size_t have = (size_t)n > header_len ? (size_t)n - header_len : 0;
+        if (have > (size_t)clen) have = (size_t)clen;
+        if (have) memcpy(body, req + header_len, have);
+        while (have < (size_t)clen) {
+            ssize_t r = recv(cfd, body + have, (size_t)clen - have, 0);
+            if (r <= 0) break;
+            have += (size_t)r;
+        }
+        int ok = (have == (size_t)clen) && stream_pip_upload(body, (size_t)clen) == 0;
+        free(body);
+        if (ok) send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
+        else    send_http(cfd, 400, "application/json", "{\"ok\":false}", 12);
+        close(cfd);
+        return;
+    }
 
     if (strcmp(method, "OPTIONS") == 0) {
         send_http(cfd, 204, "text/plain", "", 0);
@@ -174,8 +322,11 @@ static void handle_client(int cfd) {
         send_http(cfd, 200, "application/json", "{}", 2);
     } else if (strcmp(path, "/") == 0 || strncmp(path, "/index", 6) == 0) {
         send_http(cfd, 200, "text/html; charset=utf-8", WEB_PANEL_HTML, sizeof(WEB_PANEL_HTML) - 1);
-    } else if (strcmp(path, "/api/log") == 0) {
-        FILE *lf = fopen(DNG_LOG_PATH, "rb");
+    } else if (strcmp(path, "/api/log") == 0 || strncmp(path, "/api/log?", 9) == 0) {
+        int prev = strstr(path, "prev=1") != NULL;
+        const char *lpath = prev ? DNG_LOG_PATH ".prev" : DNG_LOG_PATH;
+        const char *fname = prev ? "discord-ng.prev.log" : "discord-ng.log";
+        FILE *lf = fopen(lpath, "rb");
         if (!lf) {
             send_http(cfd, 404, "text/plain", "Log file not found.\n", 20);
         } else {
@@ -191,14 +342,14 @@ static void handle_client(int cfd) {
                 int hlen = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/plain; charset=utf-8\r\n"
-                    "Content-Disposition: attachment; filename=\"discord-ng.log\"\r\n"
+                    "Content-Disposition: attachment; filename=\"%s\"\r\n"
                     "Content-Length: %zu\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
-                    "Connection: close\r\n\r\n", got);
-                send(cfd, hdr, (size_t)hlen, 0);
+                    "Connection: close\r\n\r\n", fname, got);
+                send(cfd, hdr, (size_t)hlen, MSG_NOSIGNAL);
                 size_t sent = 0;
                 while (sent < got) {
-                    ssize_t w = send(cfd, lbuf + sent, got - sent, 0);
+                    ssize_t w = send(cfd, lbuf + sent, got - sent, MSG_NOSIGNAL);
                     if (w <= 0) break;
                     sent += (size_t)w;
                 }
@@ -206,12 +357,74 @@ static void handle_client(int cfd) {
             }
             fclose(lf);
         }
+    } else if (strncmp(path, "/watch", 6) == 0) {
+        send_http(cfd, 200, "text/html; charset=utf-8", WEB_WATCH_HTML, sizeof(WEB_WATCH_HTML) - 1);
+    } else if (strcmp(path, "/api/watch/streams") == 0) {
+        char *sbuf = NULL;
+        int slen = stream_gw_get_streams_json_alloc(&sbuf);
+        if (slen >= 0 && sbuf) send_http(cfd, 200, "application/json", sbuf, (size_t)slen);
+        else send_http(cfd, 500, "application/json", "{\"streams\":[]}", strlen("{\"streams\":[]}"));
+        free(sbuf);
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/watch/start", 16) == 0) {
+        char key[192];
+        parse_qstr(path, "key", key, sizeof(key));
+        int native_audio = parse_qparam(path, "native", 0) ? 1 : 0;
+        char err[256] = {0};
+        uint32_t sid = 0;
+        int rc = stream_view_start_watch(key, native_audio, &sid, err, sizeof(err));
+        for (char *p = err; *p; p++) {
+            if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) *p = ' ';
+        }
+        char resp[400];
+        int rlen;
+        if (rc == 0) {
+            rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"sid\":%u}", sid);
+        } else if (rc == -2) {
+            rlen = snprintf(resp, sizeof(resp),
+                            "{\"ok\":false,\"busy\":true,\"retry\":true,\"error\":\"%s\"}", err);
+        } else {
+            rlen = snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}",
+                            err[0] ? err : "Could not start watching");
+        }
+        send_http(cfd, rc == 0 ? 200 : (rc == -2 ? 409 : 400), "application/json",
+                  resp, (size_t)rlen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/watch/stop") == 0) {
+        stream_view_stop_watch(0);
+        send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/watch/stop?", 16) == 0) {
+        uint32_t sid = parse_qparam(path, "sid", 0);
+        stream_view_stop_watch(sid);
+        send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
+    } else if (strcmp(path, "/api/watch/info") == 0) {
+        char *ibuf = NULL;
+        int ilen = stream_view_info_json_alloc(&ibuf);
+        if (ilen >= 0 && ibuf) send_http(cfd, 200, "application/json", ibuf, (size_t)ilen);
+        else send_http(cfd, 500, "application/json", "{\"active\":false}", strlen("{\"active\":false}"));
+        free(ibuf);
+    } else if (strcmp(path, "/api/watch/video.m4s") == 0) {
+        stream_view_http_stream(cfd, 0);
+        close(cfd);
+        return;
+    } else if (strcmp(path, "/api/watch/audio.m4s") == 0) {
+        stream_view_http_stream(cfd, 1);
+        close(cfd);
+        return;
+    } else if (strcmp(path, "/api/pip") == 0) {
+        char *pbuf = NULL;
+        int plen = stream_pip_get_json_alloc(&pbuf);
+        if (plen >= 0 && pbuf) send_http(cfd, 200, "application/json", pbuf, (size_t)plen);
+        else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
+        free(pbuf);
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/pip/clear", 14) == 0 &&
+               (path[14] == '\0' || path[14] == '?')) {
+        stream_pip_clear();
+        send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
     } else if (strcmp(path, "/api/status") == 0) {
         stream_status_t st;
         update_info_t ui;
         stream_gw_get_status(&st);
         update_check_get(&ui);
-        char json_buf[1536];
+        char json_buf[2048];
         int jlen = snprintf(json_buf, sizeof(json_buf),
             "{\"version\":\"%s\",\"gw_connected\":%s,\"username\":\"%s\",\"user_id\":\"%s\","
             "\"guild_id\":\"%s\",\"channel_id\":\"%s\",\"in_voice\":%s,"
@@ -275,6 +488,7 @@ static void handle_client(int cfd) {
         int p = (int)parse_qparam(path, "i", 99);
         if (p == 99) p = (g_preset_idx + 1) % N_PRESETS;
         if (p >= 0 && p < N_PRESETS) g_preset_idx = p;
+        quality_save_cfg();
         slog("[http] POST %s -> preset=%d\n", path, g_preset_idx);
         char resp[64];
         int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"preset\":%d}", g_preset_idx);
@@ -284,13 +498,25 @@ static void handle_client(int cfd) {
         uint32_t h   = parse_qparam(path, "h", 720);
         uint32_t fps = parse_qparam(path, "fps", 30);
         uint32_t bps = parse_qparam(path, "bps", 5000000);
+        for (int i = 0; i < N_PRESETS; i++) {
+            if (G_PRESETS[i].w == w && G_PRESETS[i].h == h &&
+                G_PRESETS[i].fps == fps && G_PRESETS[i].bps == bps) {
+                if (g_preset_idx != i) {
+                    g_preset_idx = i;
+                    quality_save_cfg();
+                }
+                break;
+            }
+        }
         int rc = stream_gw_request_start(w, h, fps, bps);
         const char *resp = (rc == 0) ? "{\"ok\":true}" : "{\"ok\":false}";
         send_http(cfd, 200, "application/json", resp, strlen(resp));
     } else if (strncmp(path, "/api/stop", 9) == 0) {
         stream_gw_request_stop();
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
-    } else if (strcmp(path, "/api/channels") == 0) {
+    } else if (strncmp(path, "/api/channels", 13) == 0 &&
+               (path[13] == '\0' || path[13] == '?')) {
+        if (strstr(path, "refresh=1")) stream_gw_refresh_channels();
         char *cbuf = NULL;
         int clen = stream_gw_get_channels_json_alloc(&cbuf);
         if (clen >= 0 && cbuf) {
@@ -327,9 +553,9 @@ static void handle_client(int cfd) {
     } else if (strncmp(path, "/api/overlay", 12) == 0 && (path[12] == '\0' || path[12] == '?')) {
         ov_load_cfg();
         if (strcmp(method, "POST") == 0 && path[12] == '?') {
-            if (strstr(path, "enabled=")) g_ov_enabled = parse_qparam(path, "enabled", 1) ? 1 : 0;
-            if (strstr(path, "self="))    g_ov_show_self = parse_qparam(path, "self", 1) ? 1 : 0;
-            if (strstr(path, "chat="))    g_ov_chat = parse_qparam(path, "chat", 1) ? 1 : 0;
+            if (qparam_value(path, "enabled")) g_ov_enabled = parse_qparam(path, "enabled", 1) ? 1 : 0;
+            if (qparam_value(path, "self"))    g_ov_show_self = parse_qparam(path, "self", 1) ? 1 : 0;
+            if (qparam_value(path, "chat"))    g_ov_chat = parse_qparam(path, "chat", 1) ? 1 : 0;
             char pbuf[24] = {0};
             parse_qstr(path, "pos", pbuf, sizeof(pbuf));
             if (pbuf[0]) {
@@ -337,6 +563,28 @@ static void handle_client(int cfd) {
                     strcmp(pbuf, "bottomRight") == 0 || strcmp(pbuf, "bottomLeft") == 0) {
                     snprintf(g_ov_pos, sizeof(g_ov_pos), "%s", pbuf);
                 }
+            }
+            char ppbuf[24] = {0};
+            parse_qstr(path, "pip_pos", ppbuf, sizeof(ppbuf));
+            if (strcmp(ppbuf, "topRight") == 0 || strcmp(ppbuf, "topLeft") == 0 ||
+                strcmp(ppbuf, "bottomRight") == 0 || strcmp(ppbuf, "bottomLeft") == 0) {
+                snprintf(g_pip_pos, sizeof(g_pip_pos), "%s", ppbuf);
+            }
+            char psbuf[24] = {0};
+            parse_qstr(path, "pip_size", psbuf, sizeof(psbuf));
+            if (strcmp(psbuf, "small") == 0 || strcmp(psbuf, "medium") == 0 ||
+                strcmp(psbuf, "large") == 0) {
+                snprintf(g_pip_size, sizeof(g_pip_size), "%s", psbuf);
+            }
+            if (qparam_value(path, "pip_enabled")) {
+                g_pip_enabled = parse_qparam(path, "pip_enabled", 1) ? 1 : 0;
+            }
+            if (qparam_value(path, "volume")) {
+                uint32_t v = parse_qparam(path, "volume", 80);
+                g_stream_volume = v > 100 ? 100 : (int)v;
+            }
+            if (qparam_value(path, "muted")) {
+                g_stream_muted = parse_qparam(path, "muted", 0) ? 1 : 0;
             }
             ov_save_cfg();
         }
@@ -346,16 +594,28 @@ static void handle_client(int cfd) {
         int ov_sup = (access("/system_ex/rnps/apps/NPXS40297/manifest.json", F_OK) == 0);
         char msgs[2048] = "[]";
         if (g_ov_chat) stream_gw_get_chat_toasts_json(msgs, sizeof(msgs));
-        char resp[2560];
+        char *live = NULL;
+        stream_gw_get_live_names_json_alloc(&live);
+        const char *live_json = live ? live : "[]";
+        char resp[4096];
         int rlen = snprintf(resp, sizeof(resp),
             "{\"supported\":%s,\"enabled\":%s,\"pos\":\"%s\",\"show_self\":%s,\"chat_toasts\":%s,"
             "\"in_game\":%s,\"idle_opacity\":0.45,\"other_idle_opacity\":0.58,\"talk_opacity\":0.95,"
-            "\"stream_state\":\"%s\",\"stream_paused\":%s,\"viewer_count\":%u,\"messages\":%s}",
+            "\"stream_state\":\"%s\",\"stream_paused\":%s,\"viewer_count\":%u,\"messages\":%s,\"live\":%s,"
+            "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\","
+            "\"volume\":%d,\"muted\":%s,\"native_available\":%s,\"native_pip\":%s,"
+            "\"native_audio\":%s}",
             ov_sup ? "true" : "false",
             g_ov_enabled ? "true" : "false", g_ov_pos,
             g_ov_show_self ? "true" : "false", g_ov_chat ? "true" : "false",
             in_game ? "true" : "false",
-            state_str(st.state), st.paused ? "true" : "false", st.viewer_count, msgs);
+            state_str(st.state), st.paused ? "true" : "false", st.viewer_count, msgs, live_json,
+            stream_pip_is_fresh() ? "true" : "false", g_pip_enabled ? "true" : "false",
+            g_pip_pos, g_pip_size, g_stream_volume, g_stream_muted ? "true" : "false",
+            stream_native_available() ? "true" : "false",
+            stream_pip_native_active() ? "true" : "false",
+            stream_native_audio_active() ? "true" : "false");
+        free(live);
         send_http(cfd, 200, "application/json", resp, (size_t)rlen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/reload_shellui") == 0) {
         char msg[256] = "Reload is not available.";
@@ -387,6 +647,17 @@ static void handle_client(int cfd) {
         send_http(cfd, 404, "text/plain", "Not Found", 9);
     }
     close(cfd);
+}
+
+struct http_conn_arg {
+    int fd;
+};
+
+static void *http_conn_thread(void *arg) {
+    int fd = ((struct http_conn_arg *)arg)->fd;
+    free(arg);
+    handle_client(fd);
+    return NULL;
 }
 
 /* Open the listening socket; -1 on failure (errno set). */
@@ -429,6 +700,7 @@ int stream_http_run(uint16_t port, volatile int *stop_flag) {
         return -1;
     }
     slog("[http] Go Live Web UI listening on http://0.0.0.0:%u/\n", (unsigned)port);
+    quality_load_cfg();
     home_stream_load_cfg();
     voice_clips_load_cfg();
 
@@ -452,7 +724,19 @@ int stream_http_run(uint16_t port, volatile int *stop_flag) {
             err = errno;
             if (cfd >= 0) {
                 accept_fails = 0;
-                handle_client(cfd);
+                struct http_conn_arg *a = (struct http_conn_arg *)malloc(sizeof(*a));
+                if (a) {
+                    a->fd = cfd;
+                    pthread_t th;
+                    if (pthread_create(&th, NULL, http_conn_thread, a) == 0) {
+                        pthread_detach(th);
+                    } else {
+                        free(a);
+                        handle_client(cfd);
+                    }
+                } else {
+                    handle_client(cfd);
+                }
             } else if (err != EINTR && err != EAGAIN && err != EWOULDBLOCK) {
                 broken = (++accept_fails >= 5);
             }

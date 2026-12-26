@@ -21,3 +21,4 @@ embed() {
 
 embed panel WEB_PANEL_HTML
 embed setup WEB_SETUP_HTML
+embed watch WEB_WATCH_HTML

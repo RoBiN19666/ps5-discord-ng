@@ -7,6 +7,8 @@
  * Intercepts STREAM_CREATE (0x1175d0) and STREAM_SERVER_UPDATE (0x117bb0) to pass
  * {stream_key, rtc_server_id, rtc_channel_id, endpoint, token} back to ps5-discord-ng
  * via g_ctx, suppressing libdiscord's dormant/broken stream ActiveCall handler.
+ * Own streams go to the original slots; the stream named by watch_key goes to
+ * the watch slots, so the browser viewer can use the same daemon gateway.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -35,7 +37,7 @@ typedef int32_t (*fn_audio_out_open_t)(int32_t user_id, int32_t type, int32_t in
 
 /* Must match DD_CTX_* layout in stream/stream_gw.cpp and src/main.c */
 struct discord_ctx {
-    uint64_t magic;              /* 0x00: "DSCNGDD1" */
+    uint64_t magic;              /* 0x00: "DSCNGDD2" */
     uint64_t ld_base;            /* 0x08: libdiscord.sprx base */
     uint64_t orig_gw_send;       /* 0x10: trampoline to 0xbdfa0 */
     uint64_t orig_ws_poll;       /* 0x18: trampoline to 0x3f9b50 */
@@ -95,14 +97,35 @@ struct discord_ctx {
     uint64_t fn_audio_out_open;  /* 0x538: real sceAudioOutOpen */
     uint32_t voice_clips;        /* 0x540: 1 = clear RESTRICTED (0x10000) on VOICE port */
     uint32_t cnt_audio_unrestrict;/* 0x544: VOICE ports opened without RESTRICTED */
+
+    /* Watch-stream bridge (added after the original layout, so all previous
+     * offsets stay stable). The payload writes watch_key before sending OP 20;
+     * matching STREAM_CREATE / STREAM_SERVER_UPDATE events are copied here. */
+    uint32_t watch_sc_seq;       /* 0x548 */
+    uint32_t watch_ssu_seq;      /* 0x54c */
+    char watch_key[128];         /* 0x550 */
+    char watch_rtc_server_id[32];/* 0x5d0 */
+    char watch_rtc_channel_id[32];/* 0x5f0 */
+    char watch_endpoint[128];    /* 0x610 */
+    char watch_token[128];       /* 0x690 */
+    char self_user_id[32];       /* 0x710 */
+    /* STREAM_DELETE / STREAM_UPDATE for a watched stream are mirrored from
+     * the gateway's raw dispatch in hook_gw_on_msg; the daemon's per-event
+     * handlers are not hooked for these. */
+    uint32_t watch_delete_seq;   /* 0x730 */
+    uint32_t watch_update_seq;   /* 0x734 */
+    uint32_t watch_paused;       /* 0x738 */
+    uint32_t _pad_watch;         /* 0x73c */
+    char watch_delete_reason[64];/* 0x740 */
 };
+_Static_assert(sizeof(struct discord_ctx) == 0x780, "discord_ctx watch block size");
 
 /* Pre-formatted web identity strings past the trampolines; must match DD_*_OFF in src/main.c */
-#define DD_WEB_PROPS_OFF     0x1D00u
+#define DD_WEB_PROPS_OFF     0x2200u
 #define DD_WEB_PROPS_CAP     0x400u
-#define DD_WEB_B64_PROPS_OFF 0x2100u
+#define DD_WEB_B64_PROPS_OFF 0x2600u
 #define DD_WEB_B64_PROPS_CAP 0x400u
-#define DD_WEB_UA_OFF        0x2500u
+#define DD_WEB_UA_OFF        0x2A00u
 #define DD_WEB_UA_CAP        0x200u
 
 __attribute__((section(".ctx"), used))
@@ -138,6 +161,32 @@ static void extract_json_str(const void *d, const char *key, volatile char *dst,
     for (int i = 0; i < 32; i++) tmp[i] = 0;
     jstr(tmp, v);
     copy_sony_str_and_free(dst, dst_cap, tmp);
+}
+
+static int cave_str_eq(const volatile char *a, const volatile char *b) {
+    if (!a || !b) return 0;
+    for (size_t i = 0; ; i++) {
+        if (a[i] != b[i]) return 0;
+        if (a[i] == '\0') return 1;
+    }
+}
+
+static void cave_str_copy(volatile char *dst, size_t cap, const volatile char *src) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; i + 1 < cap && src[i]; i++) dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+static int cave_key_owner_is(const volatile char *key, const volatile char *uid) {
+    if (!key || !uid || !uid[0]) return 0;
+    size_t kl = 0, ul = 0;
+    while (key[kl]) kl++;
+    while (uid[ul]) ul++;
+    if (kl <= ul || key[kl - ul - 1] != ':') return 0;
+    return cave_str_eq(key + (kl - ul), uid);
 }
 
 __attribute__((minsize, noinline))
@@ -228,6 +277,58 @@ static int contains_at_bounds(const char *buf, size_t len, const char *pat, size
 static int is_ready_dispatch(const char *buf, size_t len) {
     return contains_at_bounds(buf, len, "\"t\":\"READY\"", 11) ||
            contains_at_bounds(buf, len, "\"t\":\"READY_SUPPLEMENTAL\"", 24);
+}
+
+/* Mirror STREAM_DELETE/STREAM_UPDATE for the watched stream straight from the
+ * raw Gateway dispatch.  These events arrive on the daemon's gateway in
+ * bridge mode, where only the stream-create handlers are hooked. */
+static const char *raw_find(const char *buf, size_t len, const char *pat, size_t plen) {
+    if (!buf || !pat || !plen || len < plen) return 0;
+    size_t head = len < 768 ? len : 768;
+    for (size_t i = 0; i + plen <= head; i++)
+        if (mem_eq(buf + i, pat, plen)) return buf + i;
+    return 0;
+}
+
+static int raw_json_string(const char *buf, size_t len, const char *pat, size_t plen,
+                           char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    const char *p = raw_find(buf, len, pat, plen);
+    if (!p) return 0;
+    p += plen;
+    size_t i = 0;
+    while ((size_t)(p - buf) + i < len && i + 1 < cap) {
+        char c = p[i];
+        if (c == '"' || c == '\\') break;
+        out[i++] = c;
+    }
+    out[i] = '\0';
+    return i > 0;
+}
+
+static int raw_has(const char *buf, size_t len, const char *pat, size_t plen) {
+    return raw_find(buf, len, pat, plen) != 0;
+}
+
+static void mirror_watch_event(const char *buf, size_t len) {
+    if (!g_ctx.watch_key[0] || len < 64) return;
+    int del = contains_at_bounds(buf, len, "\"t\":\"STREAM_DELETE\"", 19);
+    int upd = contains_at_bounds(buf, len, "\"t\":\"STREAM_UPDATE\"", 19);
+    if (!del && !upd) return;
+    char key[160];
+    if (!raw_json_string(buf, len, "\"stream_key\":\"", 14, key, sizeof(key))) return;
+    if (!cave_str_eq(key, g_ctx.watch_key)) return;
+    if (del) {
+        char reason[64];
+        raw_json_string(buf, len, "\"reason\":\"", 10, reason, sizeof(reason));
+        cave_str_copy(g_ctx.watch_delete_reason, sizeof(g_ctx.watch_delete_reason), reason);
+        g_ctx.watch_delete_seq++;
+    }
+    if (upd) {
+        g_ctx.watch_paused = raw_has(buf, len, "\"paused\":true", 13) ? 1u : 0u;
+        g_ctx.watch_update_seq++;
+    }
 }
 
 static int should_strip_key(const char *k, size_t n) {
@@ -331,9 +432,10 @@ void hook_gw_on_msg(void *gw, const void *std_str) {
         const uint8_t *raw = (const uint8_t *)std_str;
         uint64_t len = *(const uint64_t *)(raw + 0x10);
         uint64_t cap = *(const uint64_t *)(raw + 0x18);
-        if (cap >= 0x10 && len >= 4096) {
+        if (cap >= 0x10) {
             char *buf = *(char *const *)raw;
-            if (buf && is_ready_dispatch(buf, (size_t)len)) {
+            if (buf) mirror_watch_event(buf, (size_t)len);
+            if (buf && len >= 4096 && is_ready_dispatch(buf, (size_t)len)) {
                 size_t new_len = strip_ready_json_inplace(buf, (size_t)len);
                 if (new_len < (size_t)len) {
                     g_ctx.cnt_ready_stripped++;
@@ -382,20 +484,46 @@ __attribute__((visibility("default")))
 void hook_on_stream_create(void *gw, const void *d) {
     (void)gw;
     if (!d) return;
-    extract_json_str(d, "stream_key",     g_ctx.sc_stream_key,     sizeof(g_ctx.sc_stream_key));
-    extract_json_str(d, "rtc_server_id",  g_ctx.sc_rtc_server_id,  sizeof(g_ctx.sc_rtc_server_id));
-    extract_json_str(d, "rtc_channel_id", g_ctx.sc_rtc_channel_id, sizeof(g_ctx.sc_rtc_channel_id));
-    g_ctx.sc_seq++;
+    char key[128], srv[32], ch[32];
+    extract_json_str(d, "stream_key",     key, sizeof(key));
+    extract_json_str(d, "rtc_server_id",  srv, sizeof(srv));
+    extract_json_str(d, "rtc_channel_id", ch,  sizeof(ch));
+    key[sizeof(key) - 1] = '\0';
+    srv[sizeof(srv) - 1] = '\0';
+    ch[sizeof(ch) - 1] = '\0';
+    if (g_ctx.watch_key[0] && cave_str_eq(key, g_ctx.watch_key)) {
+        cave_str_copy(g_ctx.watch_rtc_server_id, sizeof(g_ctx.watch_rtc_server_id), srv);
+        cave_str_copy(g_ctx.watch_rtc_channel_id, sizeof(g_ctx.watch_rtc_channel_id), ch);
+        g_ctx.watch_sc_seq++;
+    } else if (!g_ctx.self_user_id[0] || cave_key_owner_is(key, g_ctx.self_user_id)) {
+        cave_str_copy(g_ctx.sc_stream_key, sizeof(g_ctx.sc_stream_key), key);
+        cave_str_copy(g_ctx.sc_rtc_server_id, sizeof(g_ctx.sc_rtc_server_id), srv);
+        cave_str_copy(g_ctx.sc_rtc_channel_id, sizeof(g_ctx.sc_rtc_channel_id), ch);
+        g_ctx.sc_seq++;
+    }
 }
 
 __attribute__((visibility("default")))
 void hook_on_stream_server_update(void *gw, const void *d) {
     (void)gw;
     if (!d) return;
-    extract_json_str(d, "stream_key", g_ctx.ssu_stream_key, sizeof(g_ctx.ssu_stream_key));
-    extract_json_str(d, "endpoint",   g_ctx.ssu_endpoint,   sizeof(g_ctx.ssu_endpoint));
-    extract_json_str(d, "token",      g_ctx.ssu_token,      sizeof(g_ctx.ssu_token));
-    g_ctx.ssu_seq++;
+    char key[128], ep[128], tok[128];
+    extract_json_str(d, "stream_key", key, sizeof(key));
+    extract_json_str(d, "endpoint",   ep,  sizeof(ep));
+    extract_json_str(d, "token",      tok, sizeof(tok));
+    key[sizeof(key) - 1] = '\0';
+    ep[sizeof(ep) - 1] = '\0';
+    tok[sizeof(tok) - 1] = '\0';
+    if (g_ctx.watch_key[0] && cave_str_eq(key, g_ctx.watch_key)) {
+        cave_str_copy(g_ctx.watch_endpoint, sizeof(g_ctx.watch_endpoint), ep);
+        cave_str_copy(g_ctx.watch_token, sizeof(g_ctx.watch_token), tok);
+        g_ctx.watch_ssu_seq++;
+    } else if (!g_ctx.self_user_id[0] || cave_key_owner_is(key, g_ctx.self_user_id)) {
+        cave_str_copy(g_ctx.ssu_stream_key, sizeof(g_ctx.ssu_stream_key), key);
+        cave_str_copy(g_ctx.ssu_endpoint, sizeof(g_ctx.ssu_endpoint), ep);
+        cave_str_copy(g_ctx.ssu_token, sizeof(g_ctx.ssu_token), tok);
+        g_ctx.ssu_seq++;
+    }
 }
 
 /* DiscordDaemonCore::SetActive, through its vtable slot (core vtable +0x40).

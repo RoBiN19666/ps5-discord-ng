@@ -55,7 +55,7 @@ void vault_zero(struct vault_creds *creds) {
     for (size_t i = 0; i < sizeof(*creds); i++) p[i] = 0;
 }
 
-int vault_save(const struct vault_creds *creds) {
+static int vault_save_to(const char *path, const struct vault_creds *creds) {
     if (!g_ssl.loaded && libressl_init() != 0) return -1;
     mkdir(VAULT_DIR, 0700);
     chmod(VAULT_DIR, 0700);
@@ -88,20 +88,24 @@ int vault_save(const struct vault_creds *creds) {
     memset(key, 0, sizeof(key));
     if (!ok) return -1;
 
-    int fd = open(VAULT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return -1;
     ssize_t w1 = write(fd, &hdr, sizeof(hdr));
     ssize_t w2 = write(fd, ct, hdr.ct_len);
     close(fd);
-    chmod(VAULT_PATH, 0600);
+    chmod(path, 0600);
     return (w1 == (ssize_t)sizeof(hdr) && w2 == (ssize_t)hdr.ct_len) ? 0 : -1;
 }
 
-int vault_load(struct vault_creds *out) {
+int vault_save(const struct vault_creds *creds) {
+    return vault_save_to(VAULT_PATH, creds);
+}
+
+static int vault_load_from(const char *path, struct vault_creds *out) {
     if (!g_ssl.loaded && libressl_init() != 0) return -1;
     vault_zero(out);
 
-    int fd = open(VAULT_PATH, O_RDONLY);
+    int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     struct vault_file_hdr hdr;
     if (read(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) { close(fd); return -1; }
@@ -137,4 +141,8 @@ int vault_load(struct vault_creds *out) {
         return -1;
     }
     return 0;
+}
+
+int vault_load(struct vault_creds *out) {
+    return vault_load_from(VAULT_PATH, out);
 }

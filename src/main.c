@@ -52,6 +52,7 @@
 #include "stream_gw.h"
 #include "stream_http.h"
 #include "stream_log.h"
+#include "stream_native.h"
 #include "stream_ws.h"
 #include "shellui_coord.h"
 #include "update_check.h"
@@ -128,6 +129,42 @@ static void *dns_diag_thread(void *arg) {
 #define STOP_PATH   "/data/discord-ng/stop"
 #define STATE_PATH "/data/discord-ng/state.txt"
 #define LOG_PATH   DNG_LOG_PATH
+
+/* Best-effort fatal-signal breadcrumb.  The web UI and the log both die with
+ * the process, so without this a decoder fault, uncaught C++ exception
+ * (SIGABRT) or similar leaves no clue in discord-ng.log. */
+static int g_fatal_log_fd = -1;
+
+static void dng_fatal_handler(int sig) {
+    const char *msg = "[discord-ng] FATAL SIGNAL\n";
+    size_t n = sizeof("[discord-ng] FATAL SIGNAL\n") - 1;
+    switch (sig) {
+        case SIGSEGV: msg = "[discord-ng] FATAL SIGNAL: SIGSEGV\n"; n = sizeof("[discord-ng] FATAL SIGNAL: SIGSEGV\n") - 1; break;
+        case SIGBUS:  msg = "[discord-ng] FATAL SIGNAL: SIGBUS\n";  n = sizeof("[discord-ng] FATAL SIGNAL: SIGBUS\n") - 1; break;
+        case SIGABRT: msg = "[discord-ng] FATAL SIGNAL: SIGABRT\n"; n = sizeof("[discord-ng] FATAL SIGNAL: SIGABRT\n") - 1; break;
+        case SIGILL:  msg = "[discord-ng] FATAL SIGNAL: SIGILL\n";  n = sizeof("[discord-ng] FATAL SIGNAL: SIGILL\n") - 1; break;
+        case SIGFPE:  msg = "[discord-ng] FATAL SIGNAL: SIGFPE\n";  n = sizeof("[discord-ng] FATAL SIGNAL: SIGFPE\n") - 1; break;
+        default: break;
+    }
+    if (g_fatal_log_fd >= 0) {
+        ssize_t wr = write(g_fatal_log_fd, msg, n);
+        (void)wr;
+        fsync(g_fatal_log_fd);
+    }
+    _exit(128 + sig);
+}
+
+static void install_fatal_signal_handlers(void) {
+    int fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) g_fatal_log_fd = fd;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = dng_fatal_handler;
+    sigemptyset(&sa.sa_mask);
+    const int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
+        sigaction(sigs[i], &sa, NULL);
+}
 
 /* Per-firmware verified offsets & prologue bytes */
 struct fw_profile {
@@ -762,16 +799,16 @@ static const struct fw_profile *select_fw_profile(void) {
 #define TRAMP_GET_AVAIL_OFF 0x0C00u
 #define TRAMP_SEND_TEXT_OFF 0x0C40u
 #define TRAMP_USERCTX_OFF   0x0C00u
-#define TRAMP_DD_GWSEND_OFF 0x1C00u
-#define TRAMP_DD_WSPOLL_OFF 0x1C40u
-#define TRAMP_DD_ONMSG_OFF  0x1C80u
+#define TRAMP_DD_GWSEND_OFF 0x2C00u
+#define TRAMP_DD_WSPOLL_OFF 0x2C40u
+#define TRAMP_DD_ONMSG_OFF  0x2C80u
 #define SH_WEB_PROPS_OFF     0x1000u
 #define SH_WEB_PROPS_CAP     0x0400u
-#define DD_WEB_PROPS_OFF     0x1D00u
+#define DD_WEB_PROPS_OFF     0x2200u
 #define DD_WEB_PROPS_CAP     0x0400u
-#define DD_WEB_B64_PROPS_OFF 0x2100u
+#define DD_WEB_B64_PROPS_OFF 0x2600u
 #define DD_WEB_B64_PROPS_CAP 0x0400u
-#define DD_WEB_UA_OFF        0x2500u
+#define DD_WEB_UA_OFF        0x2A00u
 #define DD_WEB_UA_CAP        0x0200u
 
 static void dlog(const char *fmt, ...) {
@@ -1195,6 +1232,7 @@ static void shutdown_and_exit(const char *why) {
 
 /* Set by the web panel's sign-out; the watcher loop then switches back to setup. */
 static volatile int g_signed_out = 0;
+static int g_shell_gw_ready_sent = 0;
 /* Set by web panel reload button; routed through shellui_coord. */
 static volatile int g_reload_shellui = 0;
 
@@ -1228,6 +1266,28 @@ static int web_reload_shellui(char *msg, size_t cap) {
     return 0;
 }
 
+static int revoke_creds_session(struct vault_creds *c, const char *label) {
+    if (!c->token[0] || !c->raw_mode) return 0;
+    if (!strcmp(c->username, "manual") || !strcmp(c->username, "migrated")) return 0;
+    char hdrs[4096];
+    snprintf(hdrs, sizeof(hdrs),
+        "Authorization: %s\r\n"
+        "Origin: https://discord.com\r\n"
+        "Referer: https://discord.com/channels/@me\r\n"
+        "%s"
+        "Content-Type: application/json\r\n",
+        c->token, dng_ident_rest_headers());
+    char *body = NULL;
+    int st = stream_https_request("discord.com", "POST", "/api/v9/auth/logout", hdrs,
+                                  "{\"provider\":null,\"voip_provider\":null}", &body, 4096);
+    free(body);
+    memset(hdrs, 0, sizeof(hdrs));
+    int revoked = (st == 200 || st == 204);
+    dlog("sign-out: %s Discord session %s (HTTP %d)\n", label,
+         revoked ? "ended" : "NOT ended", st);
+    return revoked;
+}
+
 /* POST /api/logout: end this console's Discord session, forget the saved
  * sign-in, and let the watcher close the payload. The next launch shows the
  * sign-in page. */
@@ -1240,24 +1300,7 @@ static int web_logout(char *msg, size_t cap) {
     /* A pasted token is another device's login: revoking it would sign that
      * device out too, so only QR sign-ins (this console's own session) are ended. */
     int own_session = have && c.raw_mode && strcmp(c.username, "manual") && strcmp(c.username, "migrated");
-    int revoked = 0;
-    if (own_session) {
-        char hdrs[4096];
-        snprintf(hdrs, sizeof(hdrs),
-            "Authorization: %s\r\n"
-            "Origin: https://discord.com\r\n"
-            "Referer: https://discord.com/channels/@me\r\n"
-            "%s"
-            "Content-Type: application/json\r\n",
-            c.token, dng_ident_rest_headers());
-        char *body = NULL;
-        int st = stream_https_request("discord.com", "POST", "/api/v9/auth/logout", hdrs,
-                                      "{\"provider\":null,\"voip_provider\":null}", &body, 4096);
-        free(body);
-        memset(hdrs, 0, sizeof(hdrs));
-        revoked = (st == 200 || st == 204);
-        dlog("sign-out: Discord session %s (HTTP %d)\n", revoked ? "ended" : "NOT ended", st);
-    }
+    int revoked = have ? revoke_creds_session(&c, "primary") : 0;
     vault_zero(&c);
 
     if (unlink(VAULT_PATH) != 0 && errno != ENOENT) {
@@ -1285,6 +1328,7 @@ static int web_logout(char *msg, size_t cap) {
 /* Log the gateway IDENTIFY ShellUI's own Discord client last sent, as captured
  * (token already redacted) by hook_send_text in caves/shellui_cave.c. */
 #define SH_CTX_IDENT_SEQ 0x1a0u
+#define SH_CTX_GW_READY  0x1acu
 #define SH_IDENT_OFF     0xC80u
 #define SH_IDENT_CAP     0x380u
 static void log_shellui_identify(pid_t shell_pid, uintptr_t sh_cave, uint32_t *last_seq) {
@@ -1439,6 +1483,7 @@ static int install_shellui(pid_t shell_pid, const struct fw_profile *fw,
     int afd = shellui_coord_attach_lock(5000);
     int rc = install_shellui_unlocked(shell_pid, fw, token, tok_type, raw_mode,
                                       da_out, mono_out, cave_out);
+    if (rc == 0) g_shell_gw_ready_sent = 0;
     shellui_coord_attach_unlock(afd);
     return rc;
 }
@@ -1523,7 +1568,16 @@ static int install_party(pid_t party_pid, const struct fw_profile *fw,
 int sceKernelSetProcessName(const char *name);
 
 int main(void) {
-    sceKernelSetProcessName("ps5-discord-ng");
+    /* The payload owns several long-lived TLS/WebSocket and plain TCP
+     * connections.  A peer closing one while we write must surface as an
+     * error, not terminate the whole payload with SIGPIPE (which would also
+     * take the web panel and watch session down with it). */
+    signal(SIGPIPE, SIG_IGN);
+
+    /* Payload Manager only classifies a process as a user payload when its
+     * name ends in ".elf" and its app id is 0.  Without the suffix it shows
+     * us as a system service and refuses to stop the payload normally. */
+    sceKernelSetProcessName("ps5-discord-ng.elf");
     kmem_lock_enable();
 
     /* Seamless migration from legacy /data/discord_ng/ folder */
@@ -1548,6 +1602,7 @@ int main(void) {
     unlink(DATA_DIR "/stream.log");
 
     stream_log_init(LOG_PATH);
+    install_fatal_signal_handlers();
     dlog("ps5-discord-ng %s starting...\n", DNG_VERSION_FULL);
     if (g_replace_note[0]) dlog("%s\n", g_replace_note);
 
@@ -1571,8 +1626,12 @@ int main(void) {
     struct vault_creds creds;
     vault_zero(&creds);
 
-    int force_reauth = (access(REAUTH_PATH, F_OK) == 0);
-    if (force_reauth) unlink(REAUTH_PATH);
+    /* A stale reauth marker must not force a new QR: the gateway now detects a
+     * real 4004 live and switches to the setup page itself.  In particular, a
+     * native Discord-daemon session conflict can write this marker even though
+     * the saved token is still valid. */
+    unlink(REAUTH_PATH);
+    int force_reauth = 0;
 
     /* 1. Try encrypted vault, 2. Migrate legacy plaintext token.txt, 3. Launch one-shot QR setup page */
     if (!force_reauth && vault_load(&creds) == 0) {
@@ -1632,6 +1691,7 @@ int main(void) {
     } else {
         dlog("WARN: Go Live Avcap2 init failed\n");
     }
+    stream_native_init();
     stream_http_set_logout_handler(web_logout);
     stream_http_set_reload_ui_handler(web_reload_shellui);
     if (stream_gw_start() == 0) {
@@ -1712,10 +1772,38 @@ int main(void) {
             }
         }
 
+        /* Discord rejected the saved token (4004): drop it and switch to the
+         * QR sign-in page without waiting for a payload/console restart. */
+        int need_reauth = stream_gw_take_reauth();
+        if (need_reauth && !g_signed_out) {
+            dlog("Discord rejected the saved token (4004) — switching back to sign-in page\n");
+            /* Stop the old gateway before deleting its token.  Without this
+             * a straggling 4004 from the old connection can set reauth again
+             * right after the user signs in, wiping the new vault. */
+            stream_gw_stop_all();
+            (void)stream_gw_take_reauth();
+            unlink(REAUTH_PATH);
+            unlink(VAULT_PATH);
+            unlink(TOKEN_PATH);
+            unlink(MODE_PATH);
+            g_signed_out = 1;
+        }
+
         /* ~1 Hz crash/respawn detection for SceShellUI and ScePartyDaemon */
         if (++proc_tick >= 40u) {
             proc_tick = 0;
             if (stop_requested()) shutdown_and_exit("stop requested by a newer copy");
+            if (!g_shell_gw_ready_sent && shell_pid > 0 && sh_cave) {
+                stream_status_t sst;
+                stream_gw_get_status(&sst);
+                if (sst.gw_connected && sst.user_id[0]) {
+                    uint32_t one = 1;
+                    if (ps5_bridge_write(shell_pid, sh_cave + SH_CTX_GW_READY, &one, 4) == 0) {
+                        g_shell_gw_ready_sent = 1;
+                        dlog("Go Live gateway READY — allowing the native voice daemon to use Discord\n");
+                    }
+                }
+            }
             if (g_signed_out) {
                 g_signed_out = 0;
                 dlog("signed out from the web panel — switching back to setup page\n");
@@ -1904,14 +1992,39 @@ int main(void) {
                                 if (jmp_tgt >= DD_SYM_HOOK_GW_SEND) {
                                     uintptr_t existing_cave = (uintptr_t)(jmp_tgt - DD_SYM_HOOK_GW_SEND);
                                     uint8_t magic[8] = {0};
-                                    if (remote_read(dd_pid, existing_cave, magic, 8) == 0 &&
-                                        memcmp(magic, "DSCNGDD1", 8) == 0) {
-                                        stream_gw_set_daemon_bridge(dd_pid, (uint64_t)existing_cave);
-                                        dlog("Re-attached existing SceDiscordDaemon bridge cave @%#lx\n", (unsigned long)existing_cave);
-                                        last_ld_base = ld_base;
+                                    uint64_t cave_ld_base = 0;
+                                    int attached = 0;
+                                    if (remote_read(dd_pid, existing_cave, magic, 8) == 0) {
+                                        if (memcmp(magic, "DSCNGDD2", 8) == 0 &&
+                                            remote_read(dd_pid, existing_cave + 8,
+                                                        &cave_ld_base, 8) == 0 &&
+                                            cave_ld_base == ld_base) {
+                                            stream_gw_set_daemon_bridge(dd_pid, (uint64_t)existing_cave);
+                                            dlog("Re-attached existing SceDiscordDaemon bridge cave @%#lx\n", (unsigned long)existing_cave);
+                                            last_ld_base = ld_base;
+                                            attached = 1;
+                                        }
+                                    }
+                                    /* Recognise the immediately preceding WIP cave
+                                     * (hook_gw_send was at +0x740 there) so the user
+                                     * gets an actionable message instead of silently
+                                     * running without the bridge. */
+                                    if (!attached && jmp_tgt >= 0x740u) {
+                                        uintptr_t legacy_cave = (uintptr_t)(jmp_tgt - 0x740u);
+                                        uint8_t legacy_magic[8] = {0};
+                                        uint64_t legacy_ld_base = 0;
+                                        if (remote_read(dd_pid, legacy_cave, legacy_magic, 8) == 0 &&
+                                            memcmp(legacy_magic, "DSCNGDD1", 8) == 0 &&
+                                            remote_read(dd_pid, legacy_cave + 8,
+                                                        &legacy_ld_base, 8) == 0 &&
+                                            legacy_ld_base == ld_base) {
+                                            dlog("SceDiscordDaemon bridge cave is from the previous payload layout — full reboot required for Go Live\n");
+                                            last_ld_base = ld_base;
+                                        }
                                     }
                                 }
                             } else if (need_dave || need_cave) {
+                                uintptr_t dd_installed_cave = 0;
                                 if (!sys_ptrace(PT_ATTACH, dd_pid, 0, 0) && waitpid(dd_pid, 0, 0) != -1) {
                                     if (need_dave) {
                                         uintptr_t page = target & ~(uintptr_t)0x3fff;
@@ -1929,7 +2042,9 @@ int main(void) {
                                         if (dd_cave) {
                                             uint8_t *img = calloc(1, DD_CAVE_SIZE);
                                             if (img) {
+                                                _Static_assert(sizeof(discord_cave_bin) <= DD_WEB_PROPS_OFF, "Discord cave code overlaps its web properties");
                                                 _Static_assert(sizeof(discord_cave_bin) <= TRAMP_DD_GWSEND_OFF, "Discord cave code overlaps its trampolines");
+                                                _Static_assert(DD_WEB_UA_OFF + DD_WEB_UA_CAP <= TRAMP_DD_GWSEND_OFF, "Discord web properties overlap the trampolines");
                                                 memcpy(img, discord_cave_bin, sizeof(discord_cave_bin));
 
                                                 /* Trampoline 1: GatewaySocket::Send (20 bytes; reloc canary ptr) */
@@ -1949,7 +2064,7 @@ int main(void) {
                                                 memcpy(to, o_gw_on_msg, 17); to += 17;
                                                 make_abs_jmp14(to, ld_base + fw->ld_gw_on_msg + 17u, 14);
 
-                                                memcpy(img + 0x00, "DSCNGDD1", 8);
+                                                memcpy(img + 0x00, "DSCNGDD2", 8);
                                                 put64(img + 0x08, ld_base);
                                                 put64(img + 0x10, dd_cave + TRAMP_DD_GWSEND_OFF);
                                                 put64(img + 0x18, dd_cave + TRAMP_DD_WSPOLL_OFF);
@@ -2030,8 +2145,8 @@ int main(void) {
                                                     patch_fn(dd_pid, ld_base + fw->ld_ws_poll, o_ws_poll,     17, dd_cave + DD_SYM_HOOK_WS_POLL,                 "ld_ws_poll");
                                                     patch_fn(dd_pid, ld_base + fw->ld_on_sc,   o_on_sc,       20, dd_cave + DD_SYM_HOOK_ON_STREAM_CREATE,        "ld_on_sc");
                                                     patch_fn(dd_pid, ld_base + fw->ld_on_ssu,  o_on_ssu,      16, dd_cave + DD_SYM_HOOK_ON_STREAM_SERVER_UPDATE, "ld_on_ssu");
-                                                    stream_gw_set_daemon_bridge(dd_pid, (uint64_t)dd_cave);
-                                                    dlog("Installed SceDiscordDaemon Go Live bridge cave @%#lx\n", (unsigned long)dd_cave);
+                                                dlog("Installed SceDiscordDaemon Go Live bridge cave @%#lx\n", (unsigned long)dd_cave);
+                                                dd_installed_cave = dd_cave;
                                                 }
                                                 free(img);
                                             }
@@ -2039,6 +2154,8 @@ int main(void) {
                                     }
 
                                     sys_ptrace(PT_DETACH, dd_pid, 0, 0);
+                                    if (dd_installed_cave)
+                                        stream_gw_set_daemon_bridge(dd_pid, (uint64_t)dd_installed_cave);
                                     last_ld_base = ld_base;
                                 }
                             }

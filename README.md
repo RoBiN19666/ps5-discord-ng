@@ -4,7 +4,7 @@
 
 # ps5-discord-ng
 
-**Discord Game Base voice chat and native Go Live streaming (1080p60, 1440p60 & 4K60) for PS5.**
+**Discord Game Base voice chat, native Go Live streaming (720p–1080p60, plus experimental 1440p30/60 & 4K30/60), experimental native playback of other people's streams on PS5 (hardware H.264 + Opus PiP), web-initiated guild/DM/group voice calls, plus a browser viewer.**
 
 No PSN account, no PC, no capture card, no region checks, and no 13.60 age-assurance gate.
 Everything runs in memory from a single ELF payload — a reboot returns your console to stock.
@@ -65,6 +65,12 @@ Download the latest `ps5-discord-ng.elf` from [GitHub Releases](https://github.c
 3. Your credentials are saved encrypted on the console at `/data/discord-ng/vault.bin`.
 4. When launched at the Home screen, `ps5-discord-ng.elf` reloads the PS5 UI automatically so the **Go Live** button appears right away. (If you launched it while a game was running, click **Reload PS5 UI** on `http://<ps5-ip>:8099/` or sign out and back in once.) Then open **Game Base → Discord** and join a voice channel.
 
+> [!NOTE]
+> After signing in or rebooting, wait until `http://<ps5-ip>:8099/` shows your Discord account as connected (not **Connecting to Discord…**) before joining voice. The payload's Go Live gateway must finish its own Discord IDENTIFY first; the native voice token is held until then so the early voice join cannot kick the gateway. If the native **Voice Chat** panel does not show **Go Live** / **Watch**, click **Reload PS5 UI** once while the payload is running and reopen the Voice Chat panel. The log should show `DYNAMICALLY PATCHED NPXS40036`.
+
+> [!IMPORTANT]
+> **Updating the payload:** replacing `ps5-discord-ng.elf` does not replace the copy already running in memory. After installing a new build, a **full console reboot** is the reliable way to apply it. Re-running the ELF through the exploit loader is not always enough: hooks/caves left in the still-running SceShellUI/SceDiscordDaemon can leave Go Live unable to start until the next reboot. The **Reload PS5 UI** button only restarts SceShellUI and re-hooks the currently running payload; it does not load a new ELF.
+
 > [!WARNING]
 > **Use the QR code to sign in.** Pasting a token copied from a browser can get your Discord account disabled for "suspicious activity", because Discord sees the same session active in two places at once. The collapsible **Manual token** option is only a fallback if QR sign-in keeps failing, and asks you to confirm that risk before saving.
 
@@ -81,6 +87,16 @@ Unlocks Sony's native Discord Game Base voice chat without PSN sign-in, region r
 <div align="center">
 <img src="assets/discord-gamebase.jpg" alt="PS5 Game Base Discord" width="760">
 </div>
+
+### Web voice calls (servers, DMs, group DMs)
+
+From `http://<ps5-ip>:8099/` you can control Discord voice without opening the console UI:
+
+- **Voice channel** joins a server's guild voice channel.
+- **Direct & group calls** lists your existing DM and group-DM chats. Select one and press **Join / Start** to join an ongoing call or start a new call (which rings the other person or group).
+- **Leave** ends the current call, and **Refresh chats** reloads the DM/group list after you create a new chat on Discord.
+
+New group DMs themselves are created in Discord; the web card starts and joins their voice call. The web call controls work through the native PS5 Discord daemon.
 
 ### Voice Overlay
 
@@ -104,13 +120,39 @@ Stream your PS5 gameplay to any Discord voice channel **while staying in Game Ba
 </tr></table>
 </div>
 
-- **Hardware-encoded video & audio:** Captures H.264 video and 48 kHz stereo Opus audio directly on the PS5. Quality presets: **720p30**, **720p30 (2.5 Mbps)** for weak Wi-Fi, **720p60**, **1080p30**, **1080p60** (up to 10 Mbps), plus experimental **1440p60** (15 Mbps) and **4K60** (20 Mbps).
-  > **Warning:** Using **1440p** or **4K** streaming is **very risky** and can result in a **Discord account ban** (especially without Nitro or on anomalous stream parameters). Use at your own risk. 1440p/4K capture also cannot run while Sony Remote Play is connected.
+- **Hardware-encoded video & audio:** Captures H.264 video and 48 kHz stereo Opus audio directly on the PS5. Quality presets: **720p30**, **720p30 (2.5 Mbps)** for weak Wi-Fi, **720p60**, **1080p30**, **1080p60** (up to 10 Mbps), plus experimental **1440p30** (10 Mbps), **1440p60** (15 Mbps), **4K30** (15 Mbps) and **4K60** (20 Mbps). The selected quality is saved in `/data/discord-ng/quality.cfg` and survives reboots and payload restarts.
+> **Warning:** **1440p** streaming has a **high** ban risk and **4K** streaming has a **very high** ban risk: Discord does not officially support these stream parameters and use can result in a **Discord account ban**. Use at your own risk. 1440p/4K capture also cannot run while Sony Remote Play is connected.
 - **DAVE E2EE:** Full end-to-end encryption for voice and Go Live streams.
 - **Auto-pause between games:** Pauses the stream when a game closes and resumes automatically when you launch another game.
 - **Stream Home Screen (optional):** Enable **Stream Home Screen** from the Voice Chat panel or web UI to show PS5 menus when no game is running, and the Control Center or Home menu when opened over a game. Off by default; there is no audio on Home while no game is running.
 - **Auto-reconnect & Rest Mode:** Reconnects automatically (up to 5 attempts) if the connection drops. Rest Mode ends the stream and hides the game from your Discord status until you wake the console.
 - **Console & web controls:** Toggle **Go Live / Stop Go Live**, check live status and viewer count, and change **Stream Quality** in the Voice Chat panel or from any browser at `http://<ps5-ip>:8099/`.
+
+### Watching Streams (Web Viewer + PS5 PiP)
+
+Watch friends' Discord Go Live streams either **natively on the PS5** or **in a phone/PC browser** on the same network while the PS5 stays in Game Base voice chat. In both cases the PS5 joins the stream's RTC server as a decode-only participant and decrypts transport and DAVE E2EE.
+
+**Fully on the PS5 (experimental)**
+
+- **Start watching:** Open the native Discord **Voice Chat** panel (Game Base) and open the **Go Live** button (its tooltip is now **Go Live & Streams**). The top of that menu lists friends live in your current voice channel as **Watch: Name**, with **Stop watching** when a watch is active. No phone or PC is needed to start the watch.
+- **Video:** the PS5 hardware-decodes H.264 with `libSceVideodec2` and feeds the picture to the ShellUI PiP overlay over the game or Home screen. The PiP updates at about 5 fps; the H.264 stream itself is decoded at full rate. Full-screen viewing remains the browser viewer below.
+- **Audio:** for a watch started from the PS5 menu, Opus is decoded with `libopus` and played through PS5 audio output (`libSceAudioOut`), so the sound comes from the console/TV. A watch started from the browser still decodes the PiP natively but leaves audio in the browser, avoiding double audio.
+- **Controls:** the **Voice Overlay** menu has **Stream PiP: On/Off**, **Stream PiP Corner**, **Stream PiP Size**, **Stream Volume** and **Mute Stream**. The same settings are in the web panel under **Voice overlay**. Volume/mute controls the native PS5 audio and the browser player.
+- **Stop:** **Go Live → Stop watching**, or `POST /api/watch/stop`.
+- **Limits:** the system PiP overlay is a low-frame-rate image path (about 5 fps). Native H.264 setup needs direct memory; a 1080p VideoDec2 decoder needs roughly 110 MiB for its GPU workspace alone, and a payload process's loader budget may not provide it. Native setup is logged as `[native]` lines in `discord-ng.log` (including `direct memory pool` and decoder memory sizes); if `libSceVideodec2` or the PS5 audio port is unavailable, use the browser viewer and its **Show on PS5** relay.
+
+**In a phone/PC browser**
+
+- **Where to watch:** Open `http://<ps5-ip>:8099/` and look at **Watch streams**. Friends live in your current voice channel appear there with a **Watch** button. The viewer opens at `/watch?key=<stream key>`.
+- **Browser support:** Use a browser with Media Source Extensions, H.264 decoding and Opus in MP4 (Chrome or Edge recommended). If Opus-in-MP4 is unavailable, the viewer plays video only.
+- **If playback stalls after Tap to play:** press **Watch without sound**. The server reports whether the stream actually carries audio; when it does not, the viewer goes video-only automatically. **Watch without sound** reloads the viewer without an audio SourceBuffer, which avoids browsers waiting forever on an empty audio track.
+- **Full-screen playback:** The full-screen player runs in the browser; the PS5's own UI only has the PiP overlay. If the native decoder is available, the browser-started watch automatically gets the native PS5 PiP too.
+- **Browser PiP:** Press **PiP** in the viewer to put the player in the browser's floating picture-in-picture window. The OS lets you drag it to any corner.
+- **Fallback relay:** if the native decoder is not available, the viewer's **Show on PS5** button sends small JPEG frames from the browser to the PS5 PiP. The button is disabled automatically while the native PS5 PiP is active. The browser tab must stay open for the relay.
+- **UDP discovery retry:** if starting a watch fails with `UDP IP discovery failed`, press **Try again** after a short pause. The payload retries IP discovery for several seconds and then with a fresh UDP socket; persistent failures usually point to UDP/NAT filtering or a Discord SFU that is not answering.
+- **Stream volume:** the viewer has its own volume slider and **Mute** button. The PS5 stores the value and the native menu/web panel share it; the viewer applies it within about a second.
+- **Other voice channels:** Friends live in other channels are listed under **Also live**, but Discord requires you to be in the same voice channel to watch. Join their channel from the **Voice channel** card first.
+- **One stream at a time:** Starting another watch replaces the current one. Closing the browser viewer tab stops a browser-started watch; a watch started from the PS5 menu stays until **Stop watching**.
 
 ---
 
@@ -126,6 +168,36 @@ Stream your PS5 gameplay to any Discord voice channel **while staying in Game Ba
 2. Click **Reload PS5 UI** on `http://<ps5-ip>:8099/` (or sign out and back in once on your PS5) while `ps5-discord-ng.elf` is running so the Voice Chat panel reloads. (When launched at Home with no game open, this happens automatically.)
 3. **Check `discord-ng.log`** for `[hermes_ui] DYNAMICALLY PATCHED NPXS40036`.
 4. **Web fallback:** You can always start or stop Go Live and change stream quality from any phone or PC browser at `http://<ps5-ip>:8099/`.
+
+</details>
+
+<details>
+<summary><b>The Watch button says "Join a Discord voice channel first", or no streams are listed.</b></summary>
+
+- You must be in a Discord voice channel in Game Base. The **Voice channel** card must show the channel and the native voice bridge must be ready.
+- Only people live in your current voice channel are listed with a **Watch** button. Friends live elsewhere appear under **Also live**; join their voice channel first.
+- If you joined voice just now, wait a moment for the PS5 UI bridge to settle, then reload `http://<ps5-ip>:8099/`.
+- The viewer page is served by the PS5 at port `8099`; your phone or PC must be on the same network.
+
+</details>
+
+<details>
+<summary><b>The viewer has no picture, no sound, or says "Playback unsupported".</b></summary>
+
+- Use a browser with Media Source Extensions, H.264 and Opus-in-MP4 support (Chrome or Edge recommended). If only video plays, the browser cannot decode Opus in MP4.
+- If the page says **No video keyframe received**, the streamer may be paused or the stream may still be starting. Ask them to resume Go Live, then reload the viewer.
+- The watch path logs `[watch]` lines to `discord-ng.log` (download it at `http://<ps5-ip>:8099/api/log`).
+
+</details>
+
+<details>
+<summary><b>The PS5 PiP window is missing, frozen, or very choppy.</b></summary>
+
+- The native Discord **Voice Chat** panel now starts watches from the top of the **Go Live** menu (**Watch: Name** / **Stop watching**); **Voice Overlay → Stream PiP** turns the PiP on/off and chooses its corner and size. Make sure **Stream PiP** is **On**.
+- If the native decoder is available, the PS5 feeds the PiP itself; no phone is needed. The browser's **Show on PS5** button is only the fallback. Check for `[native]` lines in `discord-ng.log` (setup errors, `H.264 hardware decoder ready`, `PS5 audio output ready`).
+- About 5 fps is expected from the ShellUI image overlay, even though the stream is decoded at full rate. The browser player stays smooth at full frame rate.
+- If the PS5 PiP still does not appear, confirm the voice overlay is supported on your firmware (`http://<ps5-ip>:8099/api/overlay` returns `"supported": true` and `"native_available": true`). Successful native frames are logged as `[native] PS5 decoder is feeding the PiP`; fallback relay frames are logged as `[pip]`.
+- To stop it, use **Go Live → Stop watching** (or **Hide from PS5** / close the tab if using the browser fallback). A PS5-started watch keeps going until stopped; a browser-started watch stops when its tab closes.
 
 </details>
 
@@ -194,7 +266,9 @@ HBC_TOOLS_DIR=/path/to/hbc-tools HBC_DUMPS_DIR=/path/to/dumps node native_ui/bui
 ```text
 src/            payload entry, process hooks, encrypted vault, QR Remote Auth, Hermes UI installer
 caves/          position-independent x86_64 code caves (SceShellUI, ScePartyDaemon, SceDiscordDaemon, libhermes)
-stream/         native Go Live engine (Avcap2 H.264/Opus, BoringSSL WS, DAVE E2EE, RTP/RTCP, HTTP API on :8099)
+stream/         native Go Live engine (Avcap2 H.264/Opus, BoringSSL WS, DAVE E2EE, RTP/RTCP, HTTP API on :8099),
+                browser viewer (decode-only RTC, DAVE decrypt, fragmented MP4) and native PS5 playback
+                (libSceVideodec2 H.264, libopus audio, ShellUI PiP + PS5 audio output)
 native_ui/      Hermes HBC v89 delta builder for the Voice Chat panel Go Live button
 icon-worker/    Cloudflare Worker serving Rich Presence game icons (Discord fetches it; the console never contacts Sony)
 scripts/        deployment & status helpers (ctl.py)

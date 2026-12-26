@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Run blocking HTTP control UI server on 0.0.0.0:port until stop_flag is set. */
 int stream_http_run(uint16_t port, volatile int *stop_flag);
 
@@ -14,5 +18,15 @@ void stream_http_set_logout_handler(stream_http_logout_fn fn);
 
 /* Reload SceShellUI handler for POST /api/reload_shellui. */
 void stream_http_set_reload_ui_handler(stream_http_logout_fn fn);
+
+/* Current stream playback settings, shared by the browser viewer, the native
+ * PS5 player and the native Voice Chat panel. */
+int stream_http_stream_volume(void);
+int stream_http_stream_muted(void);
+int stream_http_pip_enabled(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

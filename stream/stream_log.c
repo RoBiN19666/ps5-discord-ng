@@ -304,6 +304,11 @@ void stream_log_init(const char *path) {
     mkdir("/data/discord-ng", 0700);
     pthread_mutex_lock(&g_log_mtx);
     if (g_log_fp) fclose(g_log_fp);
+    if (path && path[0]) {
+        char prev[512];
+        snprintf(prev, sizeof(prev), "%s.prev", path);
+        rename(path, prev);
+    }
     g_log_fp = fopen(path, "wb");
     pthread_mutex_unlock(&g_log_mtx);
 }

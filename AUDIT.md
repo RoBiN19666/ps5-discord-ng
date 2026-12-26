@@ -1,0 +1,307 @@
+# Аудит ps5-discord-ng (ветка с просмотром стримов)
+
+Дата: 27.12.2026  
+База: `90978b2` + незакоммиченные изменения; версия `26.12.27b`.  
+Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
+
+> Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## После логов с 27a
+
+Присланные логи сняты **до** исправленного билда: в них есть строка
+`[rtp] rx transport ct=16 aad=16 ...`, которой в новом коде уже нет. В
+`discord-ng.prev.log` виден полный успешный signaling-путь watch (STREAM_CREATE,
+STREAM_SERVER_UPDATE, OP12, SESSION_DESCRIPTION, DAVE commit, первый RTP-пакет)
+и обрыв лога сразу после него, без `[watch] session ended`. Это похоже не на
+ошибку отрисовки, а на завершение payload целиком. Для 27b добавлены:
+
+- подавление `SIGPIPE` на весь процесс и `SO_NOSIGPIPE` на WebSocket-сокете
+  (закрытие соединения больше не должно убивать весь payload);
+- `try/catch` вокруг разбора сообщений stream voice gateway (одно неожиданное
+  поле JSON не должно вызывать `std::terminate` из потока);
+- запись `FATAL SIGNAL: SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE` прямо в
+  `discord-ng.log` перед завершением;
+- более осторожные параметры `libSceVideodec2` (level 5.1 для ≤1080p, 5.2 для
+  1440p/4K; DPB 16/8/6; `optimize_progressive_video=false` для H.264) и
+  пошаговые `[native]`-логи запроса/создания декодера;
+- версия поднята до `26.12.27b`, чтобы отличать билд в логе.
+
+Если 27b всё ещё завершится, в логе должна появиться строка `FATAL SIGNAL`.
+Именно она покажет, осталась ли проблема в нативном декодере или это была
+сетевая/исключительная аварийная ситуация.
+
+## Логи 27b: подтверждённая точка зависания
+
+В логе `discord-ng.prev (1).log` последняя строка уже нового билда:
+
+```text
+[native] querying videodec compute memory
+```
+
+Строки `FATAL SIGNAL` нет, то есть это не стандартный SIGSEGV/SIGABRT,
+который перехватывает аварийный обработчик. Процесс (и вместе с ним панель)
+перестаёт работать при первом вызове VideoDec2 —
+`sceVideodec2QueryComputeMemoryInfo`.
+
+Причина по независимым реализациям: вызов VideoDec2 до инициализации AGC/GPU
+контекста. ProsperoTV получил тот же класс ошибки при запросе памяти
+VideoDec2 до инициализации AGC (исправление — сначала инициализировать AGC,
+потом запрашивать VideoDec2; см.
+[исправление ProsperoTV](https://github.com/ThatGuyKalvin/ProsperoTV/commit/fb12d4326fbd69080a9215ab5592f28365fe93a9));
+EVO и bare-metal AGC-рантайм вызывают
+`sceAgcInit` до VideoDec2. В payload AGC вообще не инициализировался.
+
+В 27c добавлено:
+
+- `dlopen("libSceAgc.sprx")`, вызов `sceAgcInit(8)` (публичный
+  one-argument ABI; двухаргументный `sceAgcInit_0090` — отдельная
+  legacy-обёртка) и проверка
+  `sceAgcGetRegisterDefaults()` **до** первого обращения к VideoDec2;
+- запрос `sceVideodec2QueryComputeMemoryInfo` перенесён с видео-потока на
+  главный поток на startup, уже после AGC; результат сохраняется и
+  используется при создании compute queue;
+- если AGC недоступен или не инициализировался — нативный H.264-декодер
+  отключается (браузер и релей PiP продолжают работать), запрос VideoDec2
+  не выполняется;
+- возможность аварийно отключить нативный декодер пустым файлом
+  `/data/discord-ng/disable_native_watch`.
+- защита от повторного зависания: перед AGC/VideoDec2 и созданием очереди
+  пишется `/data/discord-ng/native_watch.pending`. Если прошлый запуск не
+  дошёл до конца, следующий запуск сам создаёт `disable_native_watch` и
+  оставляет браузерный просмотр рабочим.
+
+## Краткий вывод
+
+Основные блокеры находятся **не в браузерном MSE-плеере**. Страница `web/watch.html` и fMP4-генератор проходят тест в headless Chrome на корректных MP4-сегментах. Проблема была на уровне протокола получения потока:
+
+1. **Неверная расшифровка Discord RTP-size AEAD при наличии RTP header extensions.** Это наиболее вероятная причина чёрного видео/ошибки «No video keyframe»: расшифровка формально могла срабатывать, но собранный H.264 access unit содержал лишние байты extension body/неверные границы NAL.
+2. **Просмотрщик не объявлял себя receive-only клиентом.** Настоящий клиент в IDENTIFY отправляет simulcast-описание `screen`, а после SESSION_DESCRIPTION — `voice op 12` с нулевыми video/rtx SSRC и пустым `streams`. Без этого потоковый сервер может не начинать отдачу/не считать подписку на видео корректной.
+3. **Просмотрщик всегда выбирал `aead_aes256_gcm_rtpsize`.** Discord обязателен `aead_xchacha20_poly1305_rtpsize`; AES — предпочтителен, но не гарантирован. Теперь режим выбирается по `READY.modes`/`SESSION_DESCRIPTION.mode`, оба режима поддержаны.
+4. **Собственный Go Live отправлял DAVE под неправильным MLS group id.** Использовался `rtc_channel_id`; для стрима группа равна `rtc_server_id - 1` (подтверждено официальной документацией и несколькими независимыми клиентами). Это могло ломать декодирование ваших стримов у других, даже если сам стрим «поднимался».
+
+## Что исправлено
+
+| Приоритет | Область | Что сделано |
+|---|---|---|
+| Критично | `stream/stream_rtp.c`, `.h` | RTP-size AEAD теперь соответствует Discord: AAD = fixed header + CSRC + 4-байтовая extension preamble; extension elements входят в ciphertext и после расшифровки удаляются, X-бит очищается. Убрана эвристика «пробных» вариантов. |
+| Критично | `stream/stream_rtp.c`, `.h` | Добавлена поддержка `aead_xchacha20_poly1305_rtpsize` (24-байтовый nonce) и выбор режима через `stream_rtp_set_key_mode()`. RTCP/PLI также используют выбранный режим. |
+| Критично | `stream/stream_view.cpp` | В IDENTIFY добавлен `streams: [{"type":"screen","rid":"100","quality":100}]`; после SESSION_DESCRIPTION отправляется receive-only `op 12` (`video_ssrc=0`, `rtx_ssrc=0`, пустой `streams`) и начальный RTCPReceiverReport, затем `op 15 any:100`. |
+| Критично | `stream/stream_gw.cpp` | Собственный Go Live теперь инициализирует DAVE с `rtc_server_id - 1`, а не с `rtc_channel_id`. |
+| Критично | `stream/stream_gw.cpp`, `caves/discord_cave.c` | Запись watch-слотов через bridge больше не затирает `self_user_id`; это устраняло классификацию чужих `STREAM_CREATE` как собственных. |
+| Высокий | `stream/stream_gw.cpp`, `caves/discord_cave.c` | В bridge-режиме теперь зеркалируются `STREAM_DELETE` и `STREAM_UPDATE` для watch-ключа (включая `reason`/`paused`). Отказ watch (`stream_full` и т.п.) больше не теряется до 20-секундного таймаута, а показывается понятная причина. |
+| Высокий | `stream/stream_gw.cpp`, `stream/stream_view.cpp` | При `STREAM_DELETE` до готовности watch выставляется ошибка с причиной; состояние «ended» тоже отдаёт сохранённый текст ошибки. |
+| Высокий | `caves/discord_cave.c`, `src/main.c` | Изменён layout cave (`DSCNGDD2`): новые поля watch-delete/update, сдвинуты web-properties. Старый cave `DSCNGDD1` не переиспользуется; в лог пишется требование полной перезагрузки. Добавлена проверка `ld_base` при повторном подключении к cave. |
+| Высокий | `caves/shellui_cave.c` | При таймауте готовности gateway нативный клиент больше не получает **пустой** Discord-токен: используется настоящий токен (прежнее поведение), а ожидание остаётся как защита от гонки IDENTIFY. |
+| Высокий | `stream/stream_view.cpp` | Новый watch больше не переиспользует активные HTTP-обработчики старого watch: очередь закрывается, старт ждёт выхода старых обработчиков; при занятости возвращается `-2`/`busy`, а не разрушается новый сеанс. |
+| Высокий | `stream/stream_view.cpp`, `web/watch.html` | Добавлены таймауты ожидания SESSION_DESCRIPTION (15 с на сервере, 25 с на странице), проверка `sid` (старая вкладка не подхватывает чужой сеанс), корректный retry при `busy`/`retry`, проверка отмены при уходе со страницы. |
+| Средний | `src/hermes_ui.c` | Кнопка Watch в нативном меню теперь повторяет `watch/start` при `busy`/`retry` (до 20 попыток), как это уже делает браузерная страница. |
+| Средний | `stream/stream_http.c` | Поиск query-параметров стал точным: `enabled=` больше не совпадает с `pip_enabled=`. Исправлен частичный `send()` ответов HTTP. |
+| Средний | `stream/stream_mp4.c` | В `avcC` добавлено обязательное расширение High-profile (chroma/bit depth/SPSExt) для `profile_idc` 100/110/122/144; добавлена проверка длины SPS/PPS. |
+| Средний | `stream/stream_native.cpp` | Удалена гонка, когда старый in-flight IDR сбрасывал флаг ожидания ключевого кадра после переполнения очереди. Флаг теперь сбрасывается только при постановке нового IDR в очередь. |
+| Средний | `src/build_payload.sh` | Сборочный каталог создаётся через `mktemp -d`; две параллельные сборки больше не удаляют объекты друг друга. |
+| Низкий | `stream/stream_native.cpp` | `g_audio_enabled` переведена в `std::atomic<bool>` (чтение из HTTP-потока). |
+| Тесты | `probes/rtp_selftest.c` | Добавлен хостовый self-test транспорта RTP: AES-256-GCM и XChaCha20-Poly1305, без/с CSRC, без/с RTP extension. |
+| Критично | `src/main.c`, `stream/stream_ws.c` | Глобально игнорируется `SIGPIPE` (плюс `SO_NOSIGPIPE`), добавлена аварийная запись фатальных сигналов в лог. |
+| высокий | `stream/stream_native.cpp` | Конфигурация VideoDec2 приведена к проверенным значениям; добавлены пошаговые логи перед запросами к декодеру. |
+| Средний | `stream/stream_view.cpp` | Разбор stream voice gateway защищён `try/catch` от исключений nlohmann/json. |
+| Критично | `stream/stream_native.cpp` | Перед VideoDec2 инициализируется AGC (`sceAgcInit(8)` + `sceAgcGetRegisterDefaults`), запрос памяти VideoDec2 перенесён на главный поток. Без успешной AGC нативный декодер отключается. Добавлена авто-блокировка нативного декодера после незавершённой инициализации. |
+
+## Звук и уведомления
+
+**Звук собственного Go Live.** Захватывается звук игры через `libSceAvcap2`:
+для 720p/1080p используется профиль 5 (ShareScreen) — это игровой звук, для
+1440p/4K — путь Remote Play. На Home-экране аудио нет по дизайну
+(`OpenAudio` возвращает busy, пока игра не запущена). Голос Discord в обычный
+Go Live не примешивается; отдельная опция **Voice in Clips** относится к
+записи клипов PS5. Если стрим идёт без звука, в логе нужно искать
+`[avcap] audio:` / `[audio] pump started`.
+
+**Звук при просмотре чужого стрима.** Запуск из нативного меню PS5
+(`native_audio=1`) декодирует Opus в `libopus` и играет через `libSceAudioOut`.
+Запуск из браузера (`native_audio=0`) оставляет звук в браузере; PS5 при этом
+показывает только PiP. Это не ошибка захвата, а выбранная схема, чтобы не было
+двойного звука.
+
+**Уведомление о начале стрима.** Сейчас `dng_notify()` использует
+`sceKernelSendNotificationRequest` как обычный системный тост без app identity
+(первый аргумент 0), поэтому консоль может показывать его как **Debug**.
+Нативные уведомления о начале звонка формирует Game Base / PartyDaemon / RNPS
+через собственный notification pipeline; этот путь не подключается простым
+вызовом ядерного тоста. Для точного «как звонок» нужно отдельно
+интегрироваться в нативный notification слой ShellUI/Game Base. Это пока не
+менялось, чтобы не сломать существующие уведомления.
+
+## Логи 27c: AGC сработал, дальше — память декодера и браузер
+
+Строки 27c:
+
+```text
+[native] AGC init=0 defaults=800c44680
+[native] videodec compute memory query=0 size=4805376
+[native] H.264 decoder is unavailable
+[native] direct memory 112352 KiB type 12: allocate 0x80020023
+```
+
+AGC-исправление подтверждено: зависания больше нет, запрос VideoDec2
+выполняется, compute queue создаётся. Но нативный H.264-декодер не может
+получить **112 352 KiB direct memory**: `0x80020023` — это `EAGAIN`
+(«нет свободного блока»). Это первая аллокация после query — GPU-workspace
+декодера (для 1080p H.264 это ~110 MiB; независимые аппаратные замеры дают
+110 MiB для 1080p и 201 MiB для 4K:
+[PHASE0](https://github.com/phantomptr/ps5upload/blob/6111c31e8763fef48ed9938f27fdc2eaee49e99b/apps/play/docs/PHASE0.md)).
+Уменьшение 16 выходных frame buffer'ов и 8 input slots до эталонных 3/3
+нужно, но **не убирает** этот 110 MiB запрос.
+
+Загрузчик payload-процесса (например, `elfldr`) вызывает `sys_budget_set(0)`,
+то есть оставляет системный бюджет direct memory
+([elfldr.c](https://github.com/ps5-payload-dev/elfldr/blob/master/elfldr.c)).
+Если в этом бюджете нет 110 MiB, нативный VideoDec2 в payload-процессе
+не запустится. В 27d:
+
+- 3 выходных frame buffer вместо 16, 3 input slots вместо 8;
+- GPU/frame/input буферы мапятся с защитой `0x32`, как в эталонном
+  VideoDec2-рантайме (shared и compute queue — `0x33`);
+- в лог добавлены размер пула direct memory, размеры `gpu/shared/frame` от
+  `QueryDecoderMemoryInfo` и отдельные строки перед каждой аллокацией;
+- после первой ошибки открытия декодера больше нет повторов дважды в секунду:
+  поток прекращает запрашивать keyframe у native-ветки до следующего сеанса.
+
+Для браузера лог 27c показал: preview и MSE-видео поступают, но страница
+всегда добавляла `audio/mp4` SourceBuffer. Проверка в headless Chromium
+воспроизводит зависание `video.play()`, если в audio SourceBuffer нет
+медиаданных; вариант только с видео на той же странице (mock-сервер,
+`noaudio=1`) проигрывается. В 27d:
+
+- сервер сообщает реальную готовность аудио (`info.audio`) только после
+  первого Opus-фрагмента, а не всегда `true`;
+- страница ждёт аудио до 1,5 с после готовности видео; если аудио нет —
+  запускает video-only, не создавая пустой audio SourceBuffer;
+- если аудиопоток всё-таки оборвался, audio SourceBuffer удаляется, чтобы
+  видео не блокировалось;
+- в overlay добавлена кнопка **Watch without sound**, которая перезапускает
+  просмотр с `noaudio=1` (на случай, если audio-track мешает конкретному
+  браузеру).
+
+## Логи 27d: direct memory подтверждён, затем UDP IP discovery
+
+27d подтвердил обе гипотезы по памяти:
+
+```text
+[native] direct memory pool=0 KiB
+[native] decoder memory: cpu=45395 KiB gpu=112340 KiB shared=11889 KiB frame=3268 KiB
+[native] allocating decoder gpu 112340 KiB
+[native] direct memory 112352 KiB type 12: allocate 0x80020023
+```
+
+То есть 112 352 KiB — это именно GPU-workspace 1080p H.264, а не наши
+frame buffer'ы. `sceKernelGetDirectMemorySize()` в payload-процессе
+возвращает 0; уменьшение очередей не решает проблему. Нативный PiP в таком
+процессе потребует другого источника direct memory/другой архитектуры, а не
+только уменьшения буферов.
+
+После первого успешного watch-сеанса следующие три браузерных сеанса
+завершились так:
+
+```text
+[rtp] UDP ready -> <ip>:50021 ...
+[rtp] IP discovery timed out
+[watch] session ended (error): UDP IP discovery failed
+```
+
+Первый IP discovery в том же процессе прошёл. Причины могут быть в
+UDP/NAT/SFU или в том, что старый voice-сеанс не был корректно закрыт.
+В 27e:
+
+- IP discovery теперь отправляет запросы примерно раз в секунду в течение
+  6 секунд, вычитывает все пришедшие UDP-пакеты (а не один на попытку) и
+  логирует неожиданные пакеты;
+- при неудаче открывается **новый UDP-сокет** и IP discovery повторяется ещё
+  до 6 секунд; в лог пишется локальный UDP-порт;
+- на этапе IP discovery сокет только `bind()`-ится, но не `connect()`-ится:
+  запрос уходит через `sendto`, ответ принимается `recvfrom` даже с другого
+  порта; только после успешного discovery сокет подключается к SFU для
+  media. Раньше connected-UDP молча отбрасывал такой ответ;
+- WebSocket при завершении watch отправляет нормальный Close frame
+  (код 1000), чтобы SFU быстрее освободил старый voice-сеанс;
+- таймаут SESSION_DESCRIPTION увеличен с 15 до 20 секунд (с учётом ретраев);
+- на странице ошибки просмотра появилась кнопка **Try again**.
+
+## Что проверено
+
+- Полная сборка payload: `bash src/build_payload.sh` → `out/ps5-discord-ng.elf` `26.12.27e (90978b2)`, 7 089 272 байта (лог: `out/build-27e.log`).
+- `probes/rtp_selftest.c`: 4 сценария (AES/XChaCha, CSRC, extension) — **OK**.
+- `probes/rtp_discovery_selftest.c`: локальный UDP-пир роняет первый запрос, шлёт мусорные датаграммы и отвечает на повтор **с другого порта** — **OK** (проверены ретрай, drain, unconnected-приём и разбор ответа).
+- `probes/mp4_selftest.c` + `ffprobe`: H.264 Main/High и Opus-in-MP4, 60 fps, валидные потоки — **OK**.
+- Headless Chrome (Chromium) на странице `web/watch.html` с mock-сервером: MSE-плеер собирает init и фрагменты, видео декодируется; проверка проводилась на синтетическом fMP4. Базовый MSE-путь исправен.
+- Headless Chrome, страница `web/watch.html` с `noaudio=1` и mock-сервером: видео-only реально проигрывается (`data-time` растёт, затем корректно приходит `Stream ended`).
+- Headless Chrome: при добавленном audio SourceBuffer без медиаданных `video.play()` остаётся в ожидании (видео стоит на `currentTime=0`, `readyState=1`). Это воспроизводимая причина «бесконечной загрузки» на тихом/битом аудиопотоке.
+- Headless Chrome в этом окружении не стартует даже эталонный audio-only Opus/AAC (нет audio-выхода), поэтому живой звук в браузере нужно проверять на реальном Chrome/Edge; сам Opus-in-MP4 контейнер проверен `ffprobe`.
+- Проверка ABI `libSceVideodec2` по независимым реализациям: размеры и смещения `VdecConfig`/`VdecMemory`/`VdecInput`/`VdecOutput` совпадают.
+- Отдельно проверено по спецификации DAVE: для H.264 **non-VCL NAL (SPS/PPS) остаются открытыми**, поэтому извлекать SPS/PPS до DAVE-decrypt корректно; это не является ошибкой текущего кода.
+
+## Что осталось (не исправлено, требует решения/проверки)
+
+1. **Нет приёма RTX/NACK и буферизации переупорядоченных пакетов.** Сейчас любая потеря или перестановка RTP-пакета помечает кадр как повреждённый и заставляет ждать следующий keyframe; NACK и обработка RTX-пакетов не реализованы. На стабильном LAN это не мешает после устранения основных багов, но на Wi-Fi это главный оставшийся источник фризов/чёрного видео. Это следующий приоритет для надёжности просмотра.
+2. **Пауза и смена RTP-сервера не применяются к уже идущему watch.** `STREAM_UPDATE paused` зеркалируется и логируется, но viewer не ставит таймеры на паузу; при `STREAM_SERVER_UPDATE` с новым endpoint/пустым endpoint текущий UDP-сеанс не переподключается. Watch может умереть по 20-секундному watchdog при паузе стримера.
+3. **Нет fallback при неготовом daemon bridge.** Если Game Base voice принадлежит демону, а cave ещё не установлен, watch ждёт до 15 с и завершается с «Voice bridge warming up». Прямой fallback через gateway payload не реализован.
+4. **Gating готовности gateway не сбрасывается при обрыве/4004.** Для нативного клиента может быть передан старый токен до переустановки cave; флаг `gw_ready` не привязан к поколению токена.
+5. **A/V-тайминги упрощены:** RTP timestamp используется как DTS (нет B-frame compensation), длительность первого видеофрагмента по умолчанию 3000 тиков (при 60 fps это 33 мс), длительность Opus жёстко 960 сэмплов. Для типичных Discord-потоков без B-frame это работает, но не является универсальным.
+6. **Нативный декодер:** лог 27d подтвердил: `direct memory pool=0 KiB`, а для 1080p H.264 VideoDec2 нужен GPU-workspace 112340 KiB; аллокация возвращает `0x80020023`. Даже после уменьшения очередей нативный PiP в payload-процессе недоступен. Для него потребуется другой источник direct memory или отдельное native-приложение; рабочим путём остаётся браузер + `Show on PS5` (JPEG-релей).
+7. **MP4-писатель:** ошибки `realloc` не имеют «липкого» флага ошибки; при OOM возможен частично записанный init. Нет обновления init при смене SPS/разрешения на лету.
+8. **Множественные стримы одновременно не поддерживаются** (Discord допускает несколько watch): API/очереди/UI рассчитаны на один активный watch.
+9. **Кодек:** просмотрщик предлагает только H.264; AV1/H.265 не поддерживаются. Для большинства Go Live-источников SFU переключит отправителя на H.264, но это не универсально.
+10. **Собственный Go Live-отправитель не добавляет RTP header extensions** (transport-wide seq id 5, playout delay id 6, screen content id 7, RID id 11), которые используют Discord-клиенты/Yapfast. Если ваш стрим принимается на сервере и сейчас, это не блокер; если официальный клиент не видит ваш стрим — это следующий кандидат на проверку.
+11. **Мелочи:** возможные короткие записи в `send_http` при переполнении вызывающего буфера; `stream_jpeg` при нечётной ширине может выйти за chroma-строку; часть probe-скриптов использует фиксированные длительности.
+12. **Нет live-проверки на PS5.** Для подтверждения нужен лог `discord-ng.log` с реального запуска.
+
+## Что проверить на консоли
+
+1. **Полностью перезагрузить PS5** (не только «Reload PS5 UI»): cave имеет новый layout `DSCNGDD2`. Если в логе есть `previous payload layout — full reboot required`, значит старый cave ещё жив и нужна перезагрузка.
+2. Запустить именно новый ELF версии **26.12.27e**, дождаться `READY`/`Go Live gateway READY`, войти в голосовой канал Game Base.
+   В начале лога должны быть строки `[native] initializing AGC before VideoDec2`,
+   `[native] AGC init=0x0 defaults=<ptr>`, `[native] videodec compute memory query=0x0`
+   и `[native] video decode ready`.
+   Если вместо них `[native] ... native watch disabled`, аппаратный декодер
+   на этой консоли недоступен без зависания — просмотр через браузер продолжит
+   работать.
+3. Сначала открыть `http://<ps5-ip>:8099/` и раздел **Watch streams**; начать
+   просмотр. Страница сама выберет вариант со звуком или video-only. Если после нажатия
+   **Tap to play** видео не пошло, нажать **Watch without sound** — это
+   перезапустит тот же просмотр без audio SourceBuffer. После появления
+   картинки в браузере можно нажать **Show on PS5**, чтобы отдать кадры в PiP
+   даже без нативного декодера. Если появилась ошибка **Cannot watch**, нажать
+   **Try again**; при `UDP IP discovery failed` повторить после небольшой паузы.
+4. В `discord-ng.log` искать строки:
+   - `[watch] voice READY ...`
+   - `[watch] SESSION_DESCRIPTION mode=... dave_v=...`
+   - `[watch] DAVE group=...`
+   - `[gw] STREAM_CREATE ...`
+   - `[watch] OP12 video_ssrc=...`
+   - `[dave] ...`
+   - `[native] H.264 hardware decoder ready`
+   При ошибке — последнюю строку `[watch] ...` и `[gw] STREAM_DELETE ...` из лога.
+5. Если чёрное видео осталось, в первую очередь смотреть, есть ли `OP12 video_ssrc` и `DAVE group`, и какие `SESSION_DESCRIPTION`/`STREAM_DELETE` пришли от Discord.
+6. Если новый билд снова уронит панель, в конце лога искать `FATAL SIGNAL: SIGSEGV/SIGABRT/...`. Если такой строки нет, пришлите последние 30 строк лога и время, когда перестала отвечать панель.
+7. Если хочется гарантированно исключить нативный декодер: создать пустой файл
+   `/data/discord-ng/disable_native_watch` и перезапустить payload. Тогда
+   использоваться будет только браузерный просмотр (и JPEG-релей PiP).
+8. Если AGC/VideoDec2 всё же подвесит payload, после перезагрузки просто
+   запустите 27e ещё раз: защитный файл `native_watch.pending` заставит его
+   самому создать `disable_native_watch` и работать через браузер без нативного
+   декодера. Чтобы снова попробовать нативный путь, удалите
+   `/data/discord-ng/disable_native_watch`.
+9. Для нативного декодера в логе теперь есть строки `[native] direct memory
+   pool=...`, `[native] decoder memory: cpu=... gpu=... shared=... frame=...`
+   и `[native] allocating decoder gpu/shared/frame buffers/input slots`.
+   В логе 27d уже видно: `pool=0 KiB`, `gpu=112340 KiB`, ошибка `0x80020023`.
+10. При `UDP IP discovery failed` в логе искать строки `[rtp] UDP ready ...
+    local=...`, `[rtp] IP discovery ignored UDP packet ...` и
+    `[rtp] IP discovery socket error ...`. Если одновременно Discord-демон
+    пишет `Reconnection started`/`Transport failed to send packet`, проблема
+    скорее в UDP/NAT/сети, а не в протоколе watch.
+
+## Изменённые файлы
+
+Основные: `stream/stream_rtp.c/.h`, `stream/stream_view.cpp`, `stream/stream_gw.cpp`, `caves/discord_cave.c`, `caves/shellui_cave.c`, `src/main.c`, `src/hermes_ui.c`, `stream/stream_http.c`, `stream/stream_mp4.c`, `stream/stream_native.cpp`, `web/watch.html`, `src/build_payload.sh`, `probes/rtp_selftest.c`.
+
+Отчёт намеренно отделяет подтверждённые исправления от гипотез и ограничений: после этих изменений сборка готова к проверке на PS5, но без вашего реального лога/аккаунта нельзя гарантировать, что не осталось серверного или сетевого фактора.

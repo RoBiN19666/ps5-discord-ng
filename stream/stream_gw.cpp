@@ -5,6 +5,8 @@ extern "C" {
 #include "stream_dave.h"
 #include "stream_gw.h"
 #include "stream_log.h"
+#include "stream_native.h"
+#include "stream_pip.h"
 #include "stream_rtp.h"
 #include "stream_ws.h"
 }
@@ -16,6 +18,7 @@ extern "C" {
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -145,6 +148,7 @@ static uint64_t now_ms(void) {
 /* ---- Global coordinator state ---- */
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::atomic<int> g_quit{0};
+static std::atomic<int> g_reauth{0};
 static pthread_t g_gw_thr;
 static int g_gw_thr_started = 0;
 
@@ -154,6 +158,225 @@ static stream_ws_t *g_main_ws = NULL;
 static stream_status_t g_st;
 static std::string g_session_id;
 static std::string g_voice_session_id;
+
+/* ---- Watched / watchable streams ---- */
+
+struct user_info {
+    std::string name;
+};
+
+struct watched_stream {
+    std::string key;
+    std::string guild_id;
+    std::string channel_id;
+    std::string user_id;
+    std::string name;
+};
+
+struct stream_watch_state {
+    int active = 0;
+    int send_pending = 0;
+    int sent = 0;
+    int stop_pending = 0;
+    int have_create = 0;
+    int have_server = 0;
+    int ready = 0;
+    int ended = 0;
+    int error = 0;
+    int use_bridge = 0;
+    uint64_t send_deadline_ms = 0;
+    std::string key;
+    std::string streamer_id;
+    std::string self_user_id;
+    std::string session_id;
+    std::string rtc_server_id;
+    std::string rtc_channel_id;
+    std::string endpoint;
+    std::string token;
+    std::string error_msg;
+};
+
+static std::map<std::string, watched_stream> g_streams;
+static std::map<std::string, user_info> g_user_names;
+static stream_watch_state g_watch;
+
+static std::string jstr(const json &j, const char *k) {
+    if (!j.is_object() || !j.contains(k)) return std::string();
+    const json &v = j[k];
+    return v.is_string() ? v.get<std::string>() : std::string();
+}
+
+static std::string stream_key_owner(const std::string &key) {
+    auto p = key.rfind(':');
+    return (p == std::string::npos) ? std::string() : key.substr(p + 1);
+}
+
+static bool stream_key_is_self(const std::string &key, const std::string &uid) {
+    if (key.empty() || uid.empty()) return false;
+    if (key.size() <= uid.size()) return false;
+    size_t at = key.size() - uid.size();
+    return key[at - 1] == ':' && key.compare(at, uid.size(), uid) == 0;
+}
+
+static std::string make_stream_key(const std::string &gid, const std::string &cid,
+                                   const std::string &uid) {
+    if (gid.empty()) return "call:" + cid + ":" + uid;
+    return "guild:" + gid + ":" + cid + ":" + uid;
+}
+
+/* STREAM_DELETE for the watched key.  A delete before the stream ever became
+ * usable is a rejection (stream_full, no permission, ...), not a normal end;
+ * preserve the reason so the UI can show it. */
+static void watch_mark_deleted_locked(const std::string &reason) {
+    if (!g_watch.active) return;
+    if (!g_watch.ready) {
+        g_watch.error = 1;
+        g_watch.error_msg = reason.empty() ? "Stream unavailable"
+                                            : "Stream unavailable (" + reason + ")";
+    } else {
+        g_watch.ended = 1;
+        if (!reason.empty()) g_watch.error_msg = "Stream closed (" + reason + ")";
+    }
+    g_watch.ready = 0;
+}
+
+static std::string display_name_locked(const std::string &uid) {
+    auto it = g_user_names.find(uid);
+    if (it != g_user_names.end() && !it->second.name.empty()) return it->second.name;
+    return "User " + uid;
+}
+
+static void collect_user_json(const json &u, const std::string &nick,
+                              std::map<std::string, user_info> &out) {
+    if (!u.is_object()) return;
+    std::string id = (u.contains("id") && u["id"].is_string()) ? u["id"].get<std::string>() : "";
+    if (id.empty()) return;
+
+    std::string username = (u.contains("username") && u["username"].is_string())
+                               ? u["username"].get<std::string>() : "";
+    std::string global = (u.contains("global_name") && u["global_name"].is_string())
+                             ? u["global_name"].get<std::string>() : "";
+
+    user_info info;
+    if (!nick.empty()) info.name = nick;
+    else if (!global.empty()) info.name = global;
+    else info.name = username;
+    if (info.name.empty()) info.name = "User " + id;
+    out[id] = std::move(info);
+}
+
+static void collect_member_json(const json &m, std::map<std::string, user_info> &out) {
+    if (!m.is_object()) return;
+    std::string nick = (m.contains("nick") && m["nick"].is_string())
+                           ? m["nick"].get<std::string>() : "";
+    if (m.contains("user") && m["user"].is_object())
+        collect_user_json(m["user"], nick, out);
+    else
+        collect_user_json(m, nick, out);
+}
+
+static void collect_guild_users(const json &g, std::map<std::string, user_info> &out) {
+    if (!g.is_object()) return;
+    if (g.contains("members") && g["members"].is_array()) {
+        for (const auto &m : g["members"]) collect_member_json(m, out);
+    }
+    if (g.contains("voice_states") && g["voice_states"].is_array()) {
+        for (const auto &vs : g["voice_states"]) {
+            if (!vs.is_object()) continue;
+            if (vs.contains("member") && vs["member"].is_object())
+                collect_member_json(vs["member"], out);
+            else if (vs.contains("user") && vs["user"].is_object())
+                collect_user_json(vs["user"], "", out);
+        }
+    }
+}
+
+static void collect_ready_users(const json &d, std::map<std::string, user_info> &out) {
+    if (d.contains("users") && d["users"].is_array()) {
+        for (const auto &u : d["users"]) collect_user_json(u, "", out);
+    }
+    if (d.contains("merged_members") && d["merged_members"].is_array()) {
+        for (const auto &arr : d["merged_members"]) {
+            if (!arr.is_array()) continue;
+            for (const auto &m : arr) collect_member_json(m, out);
+        }
+    }
+    if (d.contains("guilds") && d["guilds"].is_array()) {
+        for (const auto &g : d["guilds"]) collect_guild_users(g, out);
+    }
+}
+
+static void merge_users_locked(const std::map<std::string, user_info> &found) {
+    for (const auto &kv : found) g_user_names[kv.first] = kv.second;
+    /* Refresh names already attached to known streams. */
+    for (auto &kv : g_streams) {
+        auto it = g_user_names.find(kv.second.user_id);
+        if (it != g_user_names.end()) {
+            kv.second.name = it->second.name;
+        }
+    }
+}
+
+static void apply_voice_state_locked(const json &vs, const std::string &gid,
+                                     std::string *started = nullptr) {
+    if (!vs.is_object()) return;
+    std::string uid = (vs.contains("user_id") && vs["user_id"].is_string())
+                          ? vs["user_id"].get<std::string>() : "";
+    if (uid.empty()) return;
+    std::string cid = (vs.contains("channel_id") && vs["channel_id"].is_string())
+                          ? vs["channel_id"].get<std::string>() : "";
+    bool live = vs.contains("self_stream") && vs["self_stream"].is_boolean() &&
+                vs["self_stream"].get<bool>() && !cid.empty();
+
+    std::string new_key = live ? make_stream_key(gid, cid, uid) : std::string();
+    bool was_live = live && !new_key.empty() &&
+                    g_streams.find(new_key) != g_streams.end();
+
+    /* Drop any previous entry of this user in this guild/call. */
+    for (auto it = g_streams.begin(); it != g_streams.end();) {
+        if (it->second.user_id == uid && it->second.guild_id == gid)
+            it = g_streams.erase(it);
+        else
+            ++it;
+    }
+
+    if (live) {
+        watched_stream s;
+        s.key = new_key;
+        s.guild_id = gid;
+        s.channel_id = cid;
+        s.user_id = uid;
+        s.name = display_name_locked(uid);
+        std::string streamer_name = s.name.empty() ? uid : s.name;
+        bool self = uid == std::string(g_st.user_id);
+        bool same_call = g_st.in_voice &&
+                         cid == std::string(g_st.channel_id) &&
+                         gid == std::string(g_st.guild_id);
+        g_streams[s.key] = std::move(s);
+        if (started && !was_live && !self && same_call) *started = streamer_name;
+    }
+
+}
+
+static void update_streams_from_guild_locked(const json &g) {
+    if (!g.is_object()) return;
+    std::string gid = (g.contains("id") && g["id"].is_string()) ? g["id"].get<std::string>() : "";
+    if (gid.empty()) return;
+    for (auto it = g_streams.begin(); it != g_streams.end();) {
+        if (it->second.guild_id == gid) it = g_streams.erase(it);
+        else ++it;
+    }
+    if (g.contains("voice_states") && g["voice_states"].is_array()) {
+        for (const auto &vs : g["voice_states"]) apply_voice_state_locked(vs, gid);
+    }
+}
+
+static void reset_streams_from_ready_locked(const json &d) {
+    g_streams.clear();
+    if (d.contains("guilds") && d["guilds"].is_array()) {
+        for (const auto &g : d["guilds"]) update_streams_from_guild_locked(g);
+    }
+}
 
 /* ---- Rich Presence game icons ----
  * Discord only shows an image from an outside URL after it is registered
@@ -252,7 +475,7 @@ static stream_avcap_cfg_t g_req_cfg = { 1280, 720, 30, 5000000, 128000, 0 };
 
 /* ---- SceDiscordDaemon (libdiscord.sprx) bridge cave layout ---- */
 struct dd_bridge_ctx {
-    uint64_t magic;              /* 0x00: "DSCNGDD1" */
+    uint64_t magic;              /* 0x00: "DSCNGDD2" */
     uint64_t ld_base;            /* 0x08 */
     uint64_t orig_gw_send;       /* 0x10 */
     uint64_t orig_ws_poll;       /* 0x18 */
@@ -277,17 +500,44 @@ struct dd_bridge_ctx {
     char ssu_stream_key[128];    /* 0x340 */
     char ssu_endpoint[128];      /* 0x3c0 */
     char ssu_token[128];         /* 0x440 */
+
+    /* Fields added after the original 0x4c0 layout. */
+    uint8_t _pad_after_ssu[0x548 - 0x4c0];
+    uint32_t watch_sc_seq;        /* 0x548 */
+    uint32_t watch_ssu_seq;       /* 0x54c */
+    char watch_key[128];          /* 0x550 */
+    char watch_rtc_server_id[32]; /* 0x5d0 */
+    char watch_rtc_channel_id[32];/* 0x5f0 */
+    char watch_endpoint[128];     /* 0x610 */
+    char watch_token[128];        /* 0x690 */
+    char self_user_id[32];        /* 0x710 */
+    uint32_t watch_delete_seq;    /* 0x730 */
+    uint32_t watch_update_seq;    /* 0x734 */
+    uint32_t watch_paused;        /* 0x738 */
+    uint32_t _pad_watch;          /* 0x73c */
+    char watch_delete_reason[64]; /* 0x740 */
 };
+
+static_assert(offsetof(dd_bridge_ctx, watch_key) == 0x550, "discord cave watch_key offset");
+static_assert(offsetof(dd_bridge_ctx, watch_token) == 0x690, "discord cave watch_token offset");
+static_assert(offsetof(dd_bridge_ctx, watch_sc_seq) == 0x548, "discord cave watch sequence offset");
+static_assert(offsetof(dd_bridge_ctx, self_user_id) == 0x710, "discord cave self user offset");
+static_assert(offsetof(dd_bridge_ctx, watch_delete_seq) == 0x730, "discord cave watch delete offset");
+static_assert(sizeof(dd_bridge_ctx) == 0x780, "discord cave watch block size");
 
 static int g_dd_pid = 0;
 static uint64_t g_dd_cave = 0;
 static uint32_t g_dd_last_sc_seq = 0;
 static uint32_t g_dd_last_ssu_seq = 0;
+static uint32_t g_dd_last_watch_sc_seq = 0;
+static uint32_t g_dd_last_watch_ssu_seq = 0;
+static uint32_t g_dd_last_watch_delete_seq = 0;
+static uint32_t g_dd_last_watch_update_seq = 0;
 
 static int bridge_read(dd_bridge_ctx *out) {
     if (g_dd_pid <= 0 || g_dd_cave == 0) return -1;
     if (mdbg_copyout(g_dd_pid, (intptr_t)g_dd_cave, out, sizeof(*out)) != 0) return -1;
-    if (memcmp(&out->magic, "DSCNGDD1", 8) != 0) return -1;
+    if (memcmp(&out->magic, "DSCNGDD2", 8) != 0) return -1;
     return 0;
 }
 
@@ -328,6 +578,46 @@ static int bridge_send_json(const json &j) {
         return -1;
     }
     return 0;
+}
+
+/* Tell the cave which stream key we are watching and clear its watch slots.
+ * Called under g_mtx. */
+static void bridge_set_watch_key_locked(const std::string &key) {
+    if (g_dd_pid <= 0 || g_dd_cave == 0) return;
+    const size_t base = offsetof(dd_bridge_ctx, watch_sc_seq);
+    const size_t key_at = offsetof(dd_bridge_ctx, watch_key) - base;
+    const size_t self_at = offsetof(dd_bridge_ctx, self_user_id) - base;
+    const size_t total = sizeof(dd_bridge_ctx) - base;
+    uint8_t *tail = (uint8_t *)calloc(1, total);
+    if (!tail) return;
+    if (!key.empty() && key_at < total) {
+        size_t n = key.size();
+        if (n > 127) n = 127;
+        if (key_at + n > total) n = total - key_at;
+        memcpy(tail + key_at, key.data(), n);
+    }
+    /* This helper is called for every watch.  Clear the watch/delete/update
+     * slots but preserve self_user_id: its empty-id fallback would otherwise
+     * make the cave classify every other user's STREAM_CREATE as our stream. */
+    if (self_at + 32 <= total) {
+        size_t n = strnlen(g_st.user_id, 31);
+        memcpy(tail + self_at, g_st.user_id, n);
+    }
+    ps5_bridge_write(g_dd_pid, (uintptr_t)(g_dd_cave + base), tail, total);
+    free(tail);
+    g_dd_last_watch_sc_seq = 0;
+    g_dd_last_watch_ssu_seq = 0;
+    g_dd_last_watch_delete_seq = 0;
+    g_dd_last_watch_update_seq = 0;
+}
+
+static void bridge_write_self_user_locked(const char *uid) {
+    if (g_dd_pid <= 0 || g_dd_cave == 0) return;
+    char buf[32];
+    memset(buf, 0, sizeof(buf));
+    if (uid && uid[0]) snprintf(buf, sizeof(buf), "%s", uid);
+    ps5_bridge_write(g_dd_pid, (uintptr_t)(g_dd_cave + offsetof(dd_bridge_ctx, self_user_id)),
+                     buf, sizeof(buf));
 }
 
 static std::string g_stream_key;
@@ -638,11 +928,14 @@ static void *stream_session_thread(void *arg) {
     uint64_t last_hb = now_ms();
     int64_t seq_ack = -1;
 
+    /* A Go Live stream's MLS group is its media-session snowflake, which is
+     * rtc_server_id - 1.  rtc_channel_id is the RTC channel, not the DAVE
+     * group (using it makes peers reject the MLS Welcome). */
     uint64_t dave_group_id = 0;
-    if (!channel_id.empty()) {
-        dave_group_id = strtoull(channel_id.c_str(), NULL, 10);
-    } else if (!server_id.empty()) {
+    if (!server_id.empty()) {
         dave_group_id = strtoull(server_id.c_str(), NULL, 10) - 1ULL;
+    } else if (!channel_id.empty()) {
+        dave_group_id = strtoull(channel_id.c_str(), NULL, 10);
     }
 
     /* Send Voice OP 0 IDENTIFY */
@@ -1019,7 +1312,14 @@ struct cached_guild {
     std::vector<cached_vc> channels;
 };
 
+struct cached_dm {
+    std::string id;
+    int type; /* 1 = DM, 3 = group DM */
+    std::string name;
+};
+
 static std::vector<cached_guild> g_guilds;
+static std::vector<cached_dm> g_dms;
 static uint32_t    g_vc_cmd_seq = 0;
 static uint64_t    g_vc_last_poll_ms = 0;
 static std::string g_vc_cmd_action;
@@ -1170,6 +1470,150 @@ static void cache_single_guild(const json &g) {
     pthread_mutex_unlock(&g_mtx);
 }
 
+static std::string dm_user_name(const json &u) {
+    if (!u.is_object()) return "";
+    if (u.contains("global_name") && u["global_name"].is_string()) {
+        std::string n = u["global_name"].get<std::string>();
+        if (!n.empty()) return n;
+    }
+    if (u.contains("username") && u["username"].is_string()) {
+        std::string n = u["username"].get<std::string>();
+        if (!n.empty()) return n;
+    }
+    return "";
+}
+
+static bool parse_private_channel(const json &ch, const std::string &self_id,
+                                  cached_dm &out) {
+    if (!ch.is_object()) return false;
+    int type = ch.value("type", 0);
+    if (type != 1 && type != 3) return false; /* DM or GROUP_DM */
+    std::string id = ch.value("id", "");
+    if (id.empty()) return false;
+    out.id = id;
+    out.type = type;
+
+    std::string name;
+    if (ch.contains("name") && ch["name"].is_string()) name = ch["name"].get<std::string>();
+    std::vector<std::string> names;
+    if (ch.contains("recipients") && ch["recipients"].is_array()) {
+        for (const auto &u : ch["recipients"]) {
+            if (!u.is_object()) continue;
+            std::string uid = u.value("id", "");
+            if (!self_id.empty() && uid == self_id) continue;
+            std::string n = dm_user_name(u);
+            if (!n.empty()) names.push_back(n);
+        }
+    }
+    if (type == 3) {
+        if (name.empty() && !names.empty()) {
+            for (size_t i = 0; i < names.size() && i < 4; ++i) {
+                if (i) name += ", ";
+                name += names[i];
+            }
+            if (names.size() > 4) name += " +" + std::to_string(names.size() - 4);
+        }
+        if (name.empty()) name = "Group call";
+    } else {
+        if (name.empty() && !names.empty()) name = names[0];
+        if (name.empty()) name = "Direct message";
+    }
+    out.name = name;
+    return true;
+}
+
+static void cache_private_channels(const json &arr, const std::string &self_id,
+                                   bool replace) {
+    if (!arr.is_array()) return;
+    std::vector<cached_dm> list;
+    for (const auto &ch : arr) {
+        cached_dm dm;
+        if (parse_private_channel(ch, self_id, dm)) list.push_back(std::move(dm));
+    }
+    pthread_mutex_lock(&g_mtx);
+    if (replace) {
+        g_dms = std::move(list);
+    } else {
+        for (auto &dm : list) {
+            bool found = false;
+            for (auto &ex : g_dms) {
+                if (ex.id == dm.id) { ex = dm; found = true; break; }
+            }
+            if (!found) g_dms.push_back(dm);
+        }
+    }
+    pthread_mutex_unlock(&g_mtx);
+}
+
+static void cache_private_channels_from_ready(const json &d, const std::string &self_id) {
+    if (!d.contains("private_channels") || !d["private_channels"].is_array()) return;
+    cache_private_channels(d["private_channels"], self_id, true);
+}
+
+static int discord_api_get(const char *path, char **out, size_t max_body) {
+    if (out) *out = nullptr;
+    std::string token;
+    pthread_mutex_lock(&g_mtx);
+    token = g_token;
+    pthread_mutex_unlock(&g_mtx);
+    if (token.empty()) return -1;
+    std::string hdrs = "Accept: application/json\r\n"
+                       "Origin: https://discord.com\r\n"
+                       "Referer: https://discord.com/channels/@me\r\n" +
+                       std::string(dng_ident_rest_headers()) +
+                       "Authorization: " + token + "\r\n";
+    return stream_https_request("discord.com", "GET", path, hdrs.c_str(), "",
+                                out, max_body);
+}
+
+static void refresh_private_channels_from_rest(void) {
+    std::string self_id;
+    pthread_mutex_lock(&g_mtx);
+    self_id = g_st.user_id;
+    pthread_mutex_unlock(&g_mtx);
+    char *body = NULL;
+    int st = discord_api_get("/api/v9/users/@me/channels", &body, 2u * 1024u * 1024u);
+    if (st == 200 && body) {
+        json j = json::parse(body, nullptr, false);
+        if (j.is_array()) cache_private_channels(j, self_id, true);
+    }
+    free(body);
+}
+
+static void refresh_guilds_from_rest(void) {
+    char *body = NULL;
+    int st = discord_api_get("/api/v9/users/@me/guilds", &body, 1024u * 1024u);
+    if (st != 200 || !body) { free(body); return; }
+    json gj = json::parse(body, nullptr, false);
+    free(body);
+    if (!gj.is_array()) return;
+
+    std::vector<cached_guild> list;
+    for (const auto &g : gj) {
+        if (!g.is_object()) continue;
+        std::string id = g.value("id", "");
+        std::string name = g.value("name", "");
+        if (id.empty() || name.empty()) continue;
+        std::string path = "/api/v9/guilds/" + id + "/channels";
+        char *chbody = NULL;
+        int cst = discord_api_get(path.c_str(), &chbody, 1024u * 1024u);
+        if (cst != 200 || !chbody) { free(chbody); continue; }
+        json chans = json::parse(chbody, nullptr, false);
+        free(chbody);
+        if (!chans.is_array()) continue;
+        json gg = {
+            {"id", id},
+            {"name", name},
+            {"channels", std::move(chans)}
+        };
+        cached_guild cg;
+        if (parse_guild_channels(gg, cg)) list.push_back(std::move(cg));
+    }
+    pthread_mutex_lock(&g_mtx);
+    g_guilds = std::move(list);
+    pthread_mutex_unlock(&g_mtx);
+}
+
 /* Finds the user's own voice state in d.guilds[].voice_states (READY or
  * READY_SUPPLEMENTAL). Returns true and fills the IDs when found. */
 static bool find_self_voice(const json &d, const std::string &uid,
@@ -1314,7 +1758,9 @@ static void *main_gw_thread(void *arg) {
             /* Check pending UI actions */
             int do_claim_voice = 0, do_create = 0, do_delete = 0, do_launch = 0;
             int use_bridge_now = 0;
+            int do_watch = 0, do_unwatch = 0, watch_bridge = 0;
             std::string gid, cid, skey;
+            std::string watch_key;
             pthread_mutex_lock(&g_mtx);
             if (g_want_stop) {
                 g_want_stop = 0;
@@ -1416,14 +1862,72 @@ static void *main_gw_thread(void *arg) {
                 use_bridge_now = g_use_bridge;
                 do_delete = 1;
             }
-            if (g_use_bridge && !g_stream_thr_running) {
+            if (g_watch.send_pending && !g_watch.sent && !g_watch.stop_pending) {
+                if (!g_st.gw_connected || !g_st.in_voice) {
+                    g_watch.error = 1;
+                    g_watch.error_msg = "Join a Discord voice channel first";
+                    g_watch.send_pending = 0;
+                } else if (g_voice_session_id != g_session_id) {
+                    if (bridge_is_ready()) {
+                        g_watch.use_bridge = 1;
+                        g_watch.session_id = g_voice_session_id;
+                        bridge_set_watch_key_locked(g_watch.key);
+                        do_watch = 1;
+                        watch_bridge = 1;
+                        watch_key = g_watch.key;
+                        g_watch.send_pending = 0;
+                        g_watch.sent = 1;
+                    } else if (t >= g_watch.send_deadline_ms) {
+                        g_watch.error = 1;
+                        g_watch.error_msg = "Voice bridge warming up";
+                        g_watch.send_pending = 0;
+                    }
+                } else {
+                    g_watch.use_bridge = 0;
+                    g_watch.session_id = g_session_id;
+                    do_watch = 1;
+                    watch_bridge = 0;
+                    watch_key = g_watch.key;
+                    g_watch.send_pending = 0;
+                    g_watch.sent = 1;
+                }
+            }
+            if (g_watch.stop_pending) {
+                g_watch.stop_pending = 0;
+                if (g_watch.sent && !g_watch.ended) {
+                    do_unwatch = 1;
+                    watch_bridge = g_watch.use_bridge;
+                    watch_key = g_watch.key;
+                }
+                if (g_dd_pid > 0 && g_dd_cave) bridge_set_watch_key_locked(std::string());
+                g_watch.active = 0;
+                g_watch.ready = 0;
+                g_watch.have_create = 0;
+                g_watch.have_server = 0;
+                g_watch.sent = 0;
+                g_watch.send_pending = 0;
+                g_watch.ended = 0;
+                g_watch.error = 0;
+                g_watch.error_msg.clear();
+            }
+            if ((g_use_bridge || g_watch.active) && bridge_is_ready()) {
                 dd_bridge_ctx bctx;
                 if (bridge_read(&bctx) == 0) {
+                    bctx.sc_stream_key[sizeof(bctx.sc_stream_key) - 1] = '\0';
+                    bctx.sc_rtc_server_id[sizeof(bctx.sc_rtc_server_id) - 1] = '\0';
+                    bctx.sc_rtc_channel_id[sizeof(bctx.sc_rtc_channel_id) - 1] = '\0';
+                    bctx.ssu_stream_key[sizeof(bctx.ssu_stream_key) - 1] = '\0';
+                    bctx.ssu_endpoint[sizeof(bctx.ssu_endpoint) - 1] = '\0';
+                    bctx.ssu_token[sizeof(bctx.ssu_token) - 1] = '\0';
+                    bctx.watch_key[sizeof(bctx.watch_key) - 1] = '\0';
+                    bctx.watch_rtc_server_id[sizeof(bctx.watch_rtc_server_id) - 1] = '\0';
+                    bctx.watch_rtc_channel_id[sizeof(bctx.watch_rtc_channel_id) - 1] = '\0';
+                    bctx.watch_endpoint[sizeof(bctx.watch_endpoint) - 1] = '\0';
+                    bctx.watch_token[sizeof(bctx.watch_token) - 1] = '\0';
+
+                    if (g_use_bridge && !g_stream_thr_running) {
                     if (bctx.sc_seq != g_dd_last_sc_seq) {
                         g_dd_last_sc_seq = bctx.sc_seq;
-                        bctx.sc_stream_key[sizeof(bctx.sc_stream_key) - 1] = '\0';
-                        bctx.sc_rtc_server_id[sizeof(bctx.sc_rtc_server_id) - 1] = '\0';
-                        bctx.sc_rtc_channel_id[sizeof(bctx.sc_rtc_channel_id) - 1] = '\0';
                         if (!bctx.sc_rtc_server_id[0] || !bctx.sc_rtc_channel_id[0]) {
                             /* Seen right after STREAM_DELETE: no RTC server yet. Accepting it
                              * would mark a stream as created with nothing to connect to. */
@@ -1457,14 +1961,56 @@ static void *main_gw_thread(void *arg) {
                     }
                     if (bctx.ssu_seq != g_dd_last_ssu_seq) {
                         g_dd_last_ssu_seq = bctx.ssu_seq;
-                        bctx.ssu_endpoint[sizeof(bctx.ssu_endpoint) - 1] = '\0';
-                        bctx.ssu_token[sizeof(bctx.ssu_token) - 1] = '\0';
                         g_stream_endpoint = bctx.ssu_endpoint;
                         g_stream_token    = bctx.ssu_token;
                         if (!g_stream_endpoint.empty() && !g_stream_token.empty()) {
                             g_have_stream_server = 1;
                         }
                         slog("[bridge] STREAM_SERVER_UPDATE endpoint=%s\n", g_stream_endpoint.c_str());
+                    }
+                    }
+
+                    if (g_watch.active) {
+                        if (bctx.watch_sc_seq != g_dd_last_watch_sc_seq) {
+                            g_dd_last_watch_sc_seq = bctx.watch_sc_seq;
+                            if (g_watch.key == bctx.watch_key) {
+                                g_watch.rtc_server_id = bctx.watch_rtc_server_id;
+                                g_watch.rtc_channel_id = bctx.watch_rtc_channel_id;
+                                g_watch.have_create = 1;
+                                if (g_watch.have_server && !g_watch.endpoint.empty() &&
+                                    !g_watch.token.empty())
+                                    g_watch.ready = 1;
+                                slog("[bridge] watch STREAM_CREATE key=%s rtc_srv=%s rtc_ch=%s\n",
+                                     bctx.watch_key, bctx.watch_rtc_server_id,
+                                     bctx.watch_rtc_channel_id);
+                            }
+                        }
+                        if (bctx.watch_ssu_seq != g_dd_last_watch_ssu_seq) {
+                            g_dd_last_watch_ssu_seq = bctx.watch_ssu_seq;
+                            if (g_watch.key == bctx.watch_key) {
+                                g_watch.endpoint = bctx.watch_endpoint;
+                                g_watch.token = bctx.watch_token;
+                                g_watch.have_server = !g_watch.endpoint.empty() && !g_watch.token.empty();
+                                if (g_watch.have_create && g_watch.have_server) g_watch.ready = 1;
+                                slog("[bridge] watch STREAM_SERVER_UPDATE endpoint=%s\n",
+                                     g_watch.endpoint.c_str());
+                            }
+                        }
+                        if (bctx.watch_delete_seq != g_dd_last_watch_delete_seq) {
+                            g_dd_last_watch_delete_seq = bctx.watch_delete_seq;
+                            if (g_watch.key == bctx.watch_key) {
+                                std::string reason = bctx.watch_delete_reason;
+                                slog("[bridge] watch STREAM_DELETE reason=%s\n",
+                                     reason.empty() ? "unknown" : reason.c_str());
+                                watch_mark_deleted_locked(reason);
+                            }
+                        }
+                        if (bctx.watch_update_seq != g_dd_last_watch_update_seq) {
+                            g_dd_last_watch_update_seq = bctx.watch_update_seq;
+                            if (g_watch.key == bctx.watch_key)
+                                slog("[bridge] watch STREAM_UPDATE paused=%u\n",
+                                     (unsigned)bctx.watch_paused);
+                        }
                     }
                 }
             }
@@ -1545,6 +2091,27 @@ static void *main_gw_thread(void *arg) {
                 } else {
                     ws_send_json(ws, sc);
                 }
+            }
+            if (do_watch) {
+                slog("[gw] sending OP 20 STREAM_WATCH key=%s (bridge=%d)\n",
+                     watch_key.c_str(), watch_bridge);
+                json wj = {{"op", 20}, {"d", {{"stream_key", watch_key}}}};
+                if (watch_bridge) {
+                    if (bridge_send_json(wj) != 0) {
+                        pthread_mutex_lock(&g_mtx);
+                        g_watch.error = 1;
+                        g_watch.error_msg = "Could not send watch request through the voice bridge";
+                        pthread_mutex_unlock(&g_mtx);
+                    }
+                } else {
+                    ws_send_json(ws, wj);
+                }
+            }
+            if (do_unwatch) {
+                slog("[gw] sending OP 19 STREAM_DELETE (watch key=%s, bridge=%d)\n",
+                     watch_key.c_str(), watch_bridge);
+                json dj = {{"op", 19}, {"d", {{"stream_key", watch_key}}}};
+                if (watch_bridge) bridge_send_json(dj); else ws_send_json(ws, dj);
             }
             int want_pause = g_want_paused.exchange(-1);
             std::string pause_key;
@@ -1651,11 +2218,22 @@ static void *main_gw_thread(void *arg) {
                             std::string found_gid, found_cid, found_vsid;
                             find_self_voice(d, uid, found_gid, found_cid, found_vsid);
                             cache_guilds_from_ready(d);
+                            cache_private_channels_from_ready(d, uid);
+                            std::map<std::string, user_info> found_users;
+                            collect_ready_users(d, found_users);
 
                             pthread_mutex_lock(&g_mtx);
                             g_session_id = sid;
                             snprintf(g_st.user_id, sizeof(g_st.user_id), "%s", uid.c_str());
                             snprintf(g_st.username, sizeof(g_st.username), "%s", uname.c_str());
+                            bridge_write_self_user_locked(g_st.user_id);
+                            g_user_names.clear();
+                            merge_users_locked(found_users);
+                            reset_streams_from_ready_locked(d);
+                            g_st.in_voice = 0;
+                            g_st.guild_id[0] = '\0';
+                            g_st.channel_id[0] = '\0';
+                            g_voice_session_id.clear();
                             if (!found_cid.empty()) {
                                 snprintf(g_st.guild_id, sizeof(g_st.guild_id), "%s", found_gid.c_str());
                                 snprintf(g_st.channel_id, sizeof(g_st.channel_id), "%s", found_cid.c_str());
@@ -1679,8 +2257,21 @@ static void *main_gw_thread(void *arg) {
                             /* With PRIORITIZED_READY_PAYLOAD (capability 32), guild voice
                              * states can arrive here instead of in READY. */
                             std::string gid, cid, vsid;
+                            std::map<std::string, user_info> found_users;
+                            collect_ready_users(d, found_users);
+                            if (d.contains("private_channels")) {
+                                std::string self_id;
+                                pthread_mutex_lock(&g_mtx);
+                                self_id = g_st.user_id;
+                                pthread_mutex_unlock(&g_mtx);
+                                cache_private_channels_from_ready(d, self_id);
+                            }
                             pthread_mutex_lock(&g_mtx);
                             std::string uid = g_st.user_id;
+                            merge_users_locked(found_users);
+                            if (d.contains("guilds") && d["guilds"].is_array()) {
+                                for (const auto &g : d["guilds"]) update_streams_from_guild_locked(g);
+                            }
                             pthread_mutex_unlock(&g_mtx);
                             if (find_self_voice(d, uid, gid, cid, vsid)) {
                                 pthread_mutex_lock(&g_mtx);
@@ -1698,12 +2289,57 @@ static void *main_gw_thread(void *arg) {
                             slog("[gw] RESUMED\n");
                         } else if (evt == "GUILD_CREATE") {
                             cache_single_guild(d);
+                            {
+                                std::map<std::string, user_info> found_users;
+                                collect_guild_users(d, found_users);
+                                pthread_mutex_lock(&g_mtx);
+                                merge_users_locked(found_users);
+                                update_streams_from_guild_locked(d);
+                                pthread_mutex_unlock(&g_mtx);
+                            }
+                        } else if (evt == "CHANNEL_CREATE" || evt == "CHANNEL_UPDATE") {
+                            if (jstr(d, "guild_id").empty()) {
+                                std::string self_id;
+                                pthread_mutex_lock(&g_mtx);
+                                self_id = g_st.user_id;
+                                pthread_mutex_unlock(&g_mtx);
+                                cached_dm dm;
+                                if (parse_private_channel(d, self_id, dm)) {
+                                    pthread_mutex_lock(&g_mtx);
+                                    bool found = false;
+                                    for (auto &ex : g_dms) {
+                                        if (ex.id == dm.id) { ex = dm; found = true; break; }
+                                    }
+                                    if (!found) g_dms.push_back(std::move(dm));
+                                    pthread_mutex_unlock(&g_mtx);
+                                }
+                            }
+                        } else if (evt == "CHANNEL_DELETE") {
+                            if (jstr(d, "guild_id").empty()) {
+                                std::string id = jstr(d, "id");
+                                pthread_mutex_lock(&g_mtx);
+                                g_dms.erase(std::remove_if(g_dms.begin(), g_dms.end(),
+                                    [&](const cached_dm &x) { return x.id == id; }),
+                                    g_dms.end());
+                                pthread_mutex_unlock(&g_mtx);
+                            }
                         } else if (evt == "MESSAGE_CREATE") {
                             push_chat_toast(d);
                         } else if (evt == "VOICE_STATE_UPDATE") {
-                            std::string uid = d.value("user_id", "");
-                            std::string vsid = d.value("session_id", "");
+                            std::string uid = jstr(d, "user_id");
+                            std::string vsid = jstr(d, "session_id");
+                            std::string gid = jstr(d, "guild_id");
+                            std::string sidnown = jstr(d, "channel_id");
+                            bool has_stream_field = d.contains("self_stream") && d["self_stream"].is_boolean();
+                            bool now_live = has_stream_field && d["self_stream"].get<bool>();
+                            std::string started_stream;
+                            std::map<std::string, user_info> found_users;
+                            if (d.contains("member") && d["member"].is_object())
+                                collect_member_json(d["member"], found_users);
+                            else if (d.contains("user") && d["user"].is_object())
+                                collect_user_json(d["user"], "", found_users);
                             pthread_mutex_lock(&g_mtx);
+                            merge_users_locked(found_users);
                             if (uid == g_st.user_id) {
                                 if (d.contains("channel_id") && d["channel_id"].is_string()) {
                                     std::string cid_new = d["channel_id"].get<std::string>();
@@ -1728,47 +2364,103 @@ static void *main_gw_thread(void *arg) {
                                     g_waiting_voice_claim = 0;
                                     g_want_stop = 1;
                                     slog("[gw] self left voice -> stopping stream\n");
+                                    if (g_watch.active) {
+                                        g_watch.ended = 1;
+                                        g_watch.ready = 0;
+                                    }
+                                }
+                            }
+                            apply_voice_state_locked(d, gid, &started_stream);
+                            if (g_watch.active && uid == g_watch.streamer_id && has_stream_field) {
+                                bool same_stream = now_live && !sidnown.empty() &&
+                                                   make_stream_key(gid, sidnown, uid) == g_watch.key;
+                                if (!same_stream) {
+                                    g_watch.ended = 1;
+                                    g_watch.ready = 0;
                                 }
                             }
                             pthread_mutex_unlock(&g_mtx);
+                            if (!started_stream.empty()) {
+                                slog("[watch] %s started streaming\n", started_stream.c_str());
+                                dng_notify("%s started streaming", started_stream.c_str());
+                            }
                         } else if (evt == "STREAM_CREATE") {
+                            std::string key = jstr(d, "stream_key");
                             pthread_mutex_lock(&g_mtx);
-                            g_stream_key     = d.value("stream_key", "");
-                            g_rtc_server_id  = d.value("rtc_server_id", "");
-                            g_rtc_channel_id = d.value("rtc_channel_id", "");
-                            g_st.viewer_count = (d.contains("viewer_ids") && d["viewer_ids"].is_array())
-                                                ? (uint32_t)d["viewer_ids"].size() : 0;
-                            g_have_stream_create = 1;
+                            bool self = key.empty() || stream_key_is_self(key, g_st.user_id);
+                            if (self) {
+                                g_stream_key     = key;
+                                g_rtc_server_id  = jstr(d, "rtc_server_id");
+                                g_rtc_channel_id = jstr(d, "rtc_channel_id");
+                                g_st.viewer_count = (d.contains("viewer_ids") && d["viewer_ids"].is_array())
+                                                    ? (uint32_t)d["viewer_ids"].size() : 0;
+                                g_have_stream_create = 1;
+                            } else if (g_watch.active && key == g_watch.key) {
+                                g_watch.rtc_server_id  = jstr(d, "rtc_server_id");
+                                g_watch.rtc_channel_id = jstr(d, "rtc_channel_id");
+                                g_watch.have_create = 1;
+                                if (g_watch.have_server && !g_watch.endpoint.empty() &&
+                                    !g_watch.token.empty())
+                                    g_watch.ready = 1;
+                                slog("[gw] watch STREAM_CREATE key=%s rtc_srv=%s rtc_ch=%s\n",
+                                     key.c_str(), g_watch.rtc_server_id.c_str(),
+                                     g_watch.rtc_channel_id.c_str());
+                            }
                             pthread_mutex_unlock(&g_mtx);
                             slog("[gw] STREAM_CREATE key=%s rtc_srv=%s rtc_ch=%s\n",
-                                 g_stream_key.c_str(), g_rtc_server_id.c_str(), g_rtc_channel_id.c_str());
+                                 key.c_str(), jstr(d, "rtc_server_id").c_str(),
+                                 jstr(d, "rtc_channel_id").c_str());
                         } else if (evt == "STREAM_UPDATE") {
+                            std::string key = jstr(d, "stream_key");
                             pthread_mutex_lock(&g_mtx);
-                            if (d.contains("viewer_ids") && d["viewer_ids"].is_array()) {
+                            bool self = key.empty() || stream_key_is_self(key, g_st.user_id);
+                            if (self && d.contains("viewer_ids") && d["viewer_ids"].is_array()) {
                                 g_st.viewer_count = (uint32_t)d["viewer_ids"].size();
                             }
                             pthread_mutex_unlock(&g_mtx);
                         } else if (evt == "STREAM_SERVER_UPDATE") {
+                            std::string key = jstr(d, "stream_key");
+                            std::string endpoint = jstr(d, "endpoint");
+                            std::string token = jstr(d, "token");
                             pthread_mutex_lock(&g_mtx);
-                            g_stream_endpoint = d.value("endpoint", "");
-                            g_stream_token    = d.value("token", "");
-                            if (!g_stream_endpoint.empty() && !g_stream_token.empty()) {
-                                g_have_stream_server = 1;
+                            bool self = key.empty() || stream_key_is_self(key, g_st.user_id);
+                            if (self) {
+                                g_stream_endpoint = endpoint;
+                                g_stream_token    = token;
+                                if (!g_stream_endpoint.empty() && !g_stream_token.empty()) {
+                                    g_have_stream_server = 1;
+                                }
+                            } else if (g_watch.active && key == g_watch.key) {
+                                g_watch.endpoint = endpoint;
+                                g_watch.token = token;
+                                g_watch.have_server = !endpoint.empty() && !token.empty();
+                                if (g_watch.have_create && g_watch.have_server) g_watch.ready = 1;
+                                slog("[gw] watch STREAM_SERVER_UPDATE endpoint=%s\n", endpoint.c_str());
                             }
                             pthread_mutex_unlock(&g_mtx);
-                            slog("[gw] STREAM_SERVER_UPDATE endpoint=%s\n", g_stream_endpoint.c_str());
+                            slog("[gw] STREAM_SERVER_UPDATE key=%s endpoint=%s\n",
+                                 key.c_str(), endpoint.c_str());
                         } else if (evt == "STREAM_DELETE") {
-                            std::string reason = d.value("reason", "");
+                            std::string reason = jstr(d, "reason");
+                            std::string key = jstr(d, "stream_key");
                             slog("[gw] STREAM_DELETE reason=%s\n", reason.c_str());
                             pthread_mutex_lock(&g_mtx);
-                            g_stream_stop.store(1);
-                            g_stream_key.clear();
-                            g_st.viewer_count = 0;
-                            if (!g_stream_thr_running) {
-                                g_st.state = STREAM_STATE_ERROR;
-                                snprintf(g_st.last_error, sizeof(g_st.last_error),
-                                         "Stream closed by Discord (%s)",
-                                         reason.empty() ? "unknown" : reason.c_str());
+                            bool self = key.empty() || stream_key_is_self(key, g_st.user_id);
+                            if (self) {
+                                g_stream_stop.store(1);
+                                g_stream_key.clear();
+                                g_st.viewer_count = 0;
+                                if (!g_stream_thr_running) {
+                                    g_st.state = STREAM_STATE_ERROR;
+                                    snprintf(g_st.last_error, sizeof(g_st.last_error),
+                                             "Stream closed by Discord (%s)",
+                                             reason.empty() ? "unknown" : reason.c_str());
+                                }
+                            } else if (g_watch.active && key == g_watch.key) {
+                                watch_mark_deleted_locked(reason);
+                            }
+                            if (!key.empty()) {
+                                g_streams.erase(key);
                             }
                             pthread_mutex_unlock(&g_mtx);
                         }
@@ -1790,6 +2482,7 @@ static void *main_gw_thread(void *arg) {
         if (gw_close == 4004) {
             int fd = open(REAUTH_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
             if (fd >= 0) close(fd);
+            g_reauth.store(1);
             pthread_mutex_lock(&g_mtx);
             snprintf(g_st.last_error, sizeof(g_st.last_error),
                      "Discord sign-in expired. Relaunch Discord NG to sign in again.");
@@ -1833,6 +2526,13 @@ extern "C" int stream_gw_start(void) {
     g_session_id.clear();
     g_voice_session_id.clear();
     g_stream_key.clear();
+    g_streams.clear();
+    g_user_names.clear();
+    g_watch = stream_watch_state();
+    g_dd_last_watch_sc_seq = 0;
+    g_dd_last_watch_ssu_seq = 0;
+    g_dd_last_watch_delete_seq = 0;
+    g_dd_last_watch_update_seq = 0;
     g_want_stream = 0;
     g_want_stop = 0;
     pthread_mutex_unlock(&g_mtx);
@@ -1853,6 +2553,13 @@ extern "C" void stream_gw_stop_all(void) {
         pthread_join(g_gw_thr, NULL);
         g_gw_thr_started = 0;
     }
+    pthread_mutex_lock(&g_mtx);
+    if (g_watch.active) {
+        g_watch.error = 1;
+        g_watch.error_msg = "Discord gateway stopped";
+        g_watch.ready = 0;
+    }
+    pthread_mutex_unlock(&g_mtx);
 }
 
 extern "C" int stream_gw_request_start(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate) {
@@ -1940,22 +2647,41 @@ extern "C" void stream_gw_get_status(stream_status_t *out) {
 }
 
 extern "C" void stream_gw_set_daemon_bridge(int dd_pid, uint64_t dd_cave) {
+    char self_uid[32] = {0};
     pthread_mutex_lock(&g_mtx);
     g_dd_pid = dd_pid;
     g_dd_cave = dd_cave;
     if (dd_pid <= 0 || dd_cave == 0) {
         g_dd_last_sc_seq = 0;
         g_dd_last_ssu_seq = 0;
+        g_dd_last_watch_sc_seq = 0;
+        g_dd_last_watch_ssu_seq = 0;
+        g_dd_last_watch_delete_seq = 0;
+        g_dd_last_watch_update_seq = 0;
+        if (g_watch.active) {
+            g_watch.error = 1;
+            g_watch.error_msg = "Voice bridge stopped";
+            g_watch.ready = 0;
+        }
+    } else {
+        bridge_write_self_user_locked(g_st.user_id);
     }
+    memcpy(self_uid, g_st.user_id, sizeof(self_uid) - 1);
     pthread_mutex_unlock(&g_mtx);
-    slog("[bridge] daemon bridge %s (pid=%d cave=%#lx)\n",
-         (dd_pid > 0 && dd_cave) ? "ARMED" : "CLEARED", dd_pid, (unsigned long)dd_cave);
+    slog("[bridge] daemon bridge %s (pid=%d cave=%#lx self=%s)\n",
+         (dd_pid > 0 && dd_cave) ? "ARMED" : "CLEARED", dd_pid, (unsigned long)dd_cave, self_uid);
+}
+
+extern "C" int stream_gw_refresh_channels(void) {
+    refresh_private_channels_from_rest();
+    refresh_guilds_from_rest();
+    return 0;
 }
 
 extern "C" int stream_gw_get_channels_json_alloc(char **out) {
     if (!out) return -1;
     *out = nullptr;
-    json j = {{"guilds", json::array()}};
+    json j = {{"guilds", json::array()}, {"dms", json::array()}};
     pthread_mutex_lock(&g_mtx);
     for (const auto &g : g_guilds) {
         json jg = {{"id", g.id}, {"name", g.name}, {"channels", json::array()}};
@@ -1963,6 +2689,9 @@ extern "C" int stream_gw_get_channels_json_alloc(char **out) {
             jg["channels"].push_back({{"id", c.id}, {"name", c.name}, {"cat", c.cat_name}});
         }
         j["guilds"].push_back(std::move(jg));
+    }
+    for (const auto &d : g_dms) {
+        j["dms"].push_back({{"id", d.id}, {"name", d.name}, {"type", d.type}});
     }
     pthread_mutex_unlock(&g_mtx);
     std::string s = j.dump();
@@ -2061,4 +2790,171 @@ extern "C" int stream_gw_get_chat_toasts_json(char *out, size_t cap) {
     }
     memcpy(out, s.c_str(), s.size() + 1);
     return (int)s.size();
+}
+
+/* ---- Watching other users' streams ---- */
+
+extern "C" int stream_gw_watch_begin(const char *stream_key) {
+    if (!stream_key || !stream_key[0] || strlen(stream_key) >= 128) return -1;
+    if (strncmp(stream_key, "guild:", 6) != 0 && strncmp(stream_key, "call:", 5) != 0)
+        return -1;
+    for (const char *p = stream_key; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c >= 0x7f) return -1;
+    }
+
+    pthread_mutex_lock(&g_mtx);
+    if (!g_st.gw_connected || !g_st.in_voice) {
+        pthread_mutex_unlock(&g_mtx);
+        return -1;
+    }
+    if (g_watch.active) {
+        if (!g_watch.stop_pending) {
+            /* Take over: let the main loop send OP 19 for the previous watch. */
+            g_watch.stop_pending = 1;
+        }
+        pthread_mutex_unlock(&g_mtx);
+        return -2;
+    }
+
+    std::string key(stream_key);
+    g_watch = stream_watch_state();
+    g_watch.active = 1;
+    g_watch.key = key;
+    g_watch.streamer_id = stream_key_owner(key);
+    g_watch.self_user_id = g_st.user_id;
+    g_watch.session_id = g_voice_session_id.empty() ? g_session_id : g_voice_session_id;
+    g_watch.send_pending = 1;
+    g_watch.send_deadline_ms = now_ms() + 15000;
+    if (g_dd_pid > 0 && g_dd_cave) bridge_set_watch_key_locked(key);
+    std::string streamer = g_watch.streamer_id;
+    int bridge = (g_voice_session_id != g_session_id) ? 1 : 0;
+    pthread_mutex_unlock(&g_mtx);
+
+    slog("[watch] begin key=%s streamer=%s bridge=%d\n",
+         key.c_str(), streamer.c_str(), bridge);
+    return 0;
+}
+
+extern "C" void stream_gw_watch_cancel(void) {
+    pthread_mutex_lock(&g_mtx);
+    if (g_watch.active) g_watch.stop_pending = 1;
+    pthread_mutex_unlock(&g_mtx);
+}
+
+extern "C" int stream_gw_watch_get(stream_watch_creds_t *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&g_mtx);
+    int state = 0;
+    if (g_watch.active) {
+        if (g_watch.error) state = 4;
+        else if (g_watch.ended) state = 3;
+        else if (g_watch.ready) state = 2;
+        else state = 1;
+    }
+    out->state = state;
+    snprintf(out->key, sizeof(out->key), "%s", g_watch.key.c_str());
+    snprintf(out->streamer_id, sizeof(out->streamer_id), "%s", g_watch.streamer_id.c_str());
+    snprintf(out->self_user_id, sizeof(out->self_user_id), "%s", g_watch.self_user_id.c_str());
+    snprintf(out->session_id, sizeof(out->session_id), "%s", g_watch.session_id.c_str());
+    snprintf(out->rtc_server_id, sizeof(out->rtc_server_id), "%s", g_watch.rtc_server_id.c_str());
+    snprintf(out->rtc_channel_id, sizeof(out->rtc_channel_id), "%s", g_watch.rtc_channel_id.c_str());
+    snprintf(out->endpoint, sizeof(out->endpoint), "%s", g_watch.endpoint.c_str());
+    snprintf(out->token, sizeof(out->token), "%s", g_watch.token.c_str());
+    snprintf(out->error, sizeof(out->error), "%s", g_watch.error_msg.c_str());
+    pthread_mutex_unlock(&g_mtx);
+    return state;
+}
+
+extern "C" int stream_gw_take_reauth(void) {
+    return g_reauth.exchange(0);
+}
+
+extern "C" int stream_gw_get_streams_json_alloc(char **out) {
+    if (!out) return -1;
+    *out = nullptr;
+    json j = json::object();
+    pthread_mutex_lock(&g_mtx);
+    j["guild_id"] = g_st.guild_id;
+    j["channel_id"] = g_st.channel_id;
+    j["in_voice"] = g_st.in_voice ? true : false;
+    j["watch_key"] = g_watch.active ? g_watch.key : "";
+    j["watch_state"] = g_watch.active ? (g_watch.error ? 4 : (g_watch.ended ? 3 : (g_watch.ready ? 2 : 1))) : 0;
+    j["watch_error"] = g_watch.error_msg;
+    j["native_available"] = stream_native_available() ? true : false;
+    j["native_pip"] = stream_pip_native_active() ? true : false;
+
+    std::vector<const watched_stream *> list;
+    for (const auto &kv : g_streams) {
+        const watched_stream &s = kv.second;
+        if (!g_st.user_id[0] || s.user_id != g_st.user_id) list.push_back(&s);
+    }
+    std::sort(list.begin(), list.end(), [](const watched_stream *a, const watched_stream *b) {
+        if (a->channel_id != b->channel_id) return a->channel_id < b->channel_id;
+        return a->name < b->name;
+    });
+
+    json arr = json::array();
+    for (const watched_stream *s : list) {
+        bool current = g_st.in_voice && s->channel_id == g_st.channel_id &&
+                       s->guild_id == g_st.guild_id;
+        arr.push_back({
+            {"key", s->key},
+            {"user_id", s->user_id},
+            {"name", s->name},
+            {"guild_id", s->guild_id},
+            {"channel_id", s->channel_id},
+            {"current", current}
+        });
+    }
+    j["streams"] = std::move(arr);
+    pthread_mutex_unlock(&g_mtx);
+
+    std::string s = j.dump();
+    if (s.size() > 8u * 1024u * 1024u) return -1;
+    char *buf = (char *)malloc(s.size() + 1);
+    if (!buf) return -1;
+    memcpy(buf, s.c_str(), s.size() + 1);
+    *out = buf;
+    return (int)s.size();
+}
+
+extern "C" int stream_gw_get_stream_name(const char *stream_key, char *out, size_t cap) {
+    if (!stream_key || !out || cap == 0) return -1;
+    out[0] = '\0';
+    pthread_mutex_lock(&g_mtx);
+    auto it = g_streams.find(stream_key);
+    std::string name;
+    if (it != g_streams.end()) name = it->second.name;
+    else {
+        std::string uid = stream_key_owner(stream_key);
+        if (!uid.empty()) name = display_name_locked(uid);
+    }
+    snprintf(out, cap, "%s", name.c_str());
+    pthread_mutex_unlock(&g_mtx);
+    return name.empty() ? -1 : 0;
+}
+
+extern "C" int stream_gw_get_live_names_json_alloc(char **out) {
+    if (!out) return -1;
+    *out = nullptr;
+    json arr = json::array();
+    pthread_mutex_lock(&g_mtx);
+    int count = 0;
+    for (const auto &kv : g_streams) {
+        const watched_stream &s = kv.second;
+        if (!g_st.in_voice || s.channel_id != g_st.channel_id || s.guild_id != g_st.guild_id)
+            continue;
+        if (g_st.user_id[0] && s.user_id == g_st.user_id) continue;
+        if (count++ >= 6) break;
+        arr.push_back(s.name);
+    }
+    pthread_mutex_unlock(&g_mtx);
+    std::string str = arr.dump();
+    char *buf = (char *)malloc(str.size() + 1);
+    if (!buf) return -1;
+    memcpy(buf, str.c_str(), str.size() + 1);
+    *out = buf;
+    return (int)str.size();
 }

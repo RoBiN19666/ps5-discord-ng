@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include <time.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void stream_log_init(const char *path);
 void stream_log_close(void);
 void slog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -18,5 +22,9 @@ void log_redact_secret(const char *s);
 
 /* Show a PS5 system notification (not logged). */
 void dng_notify(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -64,6 +64,9 @@ struct stream_rtp {
     pthread_mutex_t tx_mtx;
     int has_key;
     EVP_AEAD_CTX aead;
+    const EVP_AEAD *aead_alg;
+    size_t aead_nonce_len;
+    int aead_mode;
     uint32_t nonce_counter;
 
     /* Accessed exclusively from video_pump_thread (send_h264 + poll_rtcp). */
@@ -106,6 +109,8 @@ stream_rtp_t *stream_rtp_open(const char *ip, uint16_t port,
 
     int sndbuf = 2 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    int rcvbuf = 2 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
     stream_rtp_t *r = calloc(1, sizeof(*r));
     if (!r) { close(fd); return NULL; }
@@ -122,17 +127,32 @@ stream_rtp_t *stream_rtp_open(const char *ip, uint16_t port,
         return NULL;
     }
 
-    if (connect(fd, (struct sockaddr *)&r->peer, sizeof(r->peer)) != 0) {
-        slog("[rtp] UDP connect(%s:%u) failed: errno=%d\n", ip, (unsigned)port, errno);
+    /* Bind locally but stay unconnected until IP discovery.  Discord's
+     * discovery responder is not guaranteed to answer from the media port,
+     * and a connected UDP socket would silently drop such a response. */
+    struct sockaddr_in local_addr;
+    memset(&local_addr, 0, sizeof(local_addr));
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    local_addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&local_addr, sizeof(local_addr)) != 0) {
+        slog("[rtp] UDP bind failed: errno=%d\n", errno);
         close(fd);
         free(r);
         return NULL;
     }
 
+    struct sockaddr_in local;
+    socklen_t local_len = sizeof(local);
+    memset(&local, 0, sizeof(local));
+    unsigned local_port = 0;
+    if (getsockname(fd, (struct sockaddr *)&local, &local_len) == 0)
+        local_port = (unsigned)ntohs(local.sin_port);
+
     pthread_mutex_init(&r->tx_mtx, NULL);
     EVP_AEAD_CTX_zero(&r->aead);
-    slog("[rtp] UDP ready -> %s:%u (v_ssrc=%u a_ssrc=%u rtx_ssrc=%u)\n",
-         ip, (unsigned)port, video_ssrc, audio_ssrc, rtx_ssrc);
+    slog("[rtp] UDP ready -> %s:%u local=%u (v_ssrc=%u a_ssrc=%u rtx_ssrc=%u)\n",
+         ip, (unsigned)port, local_port, video_ssrc, audio_ssrc, rtx_ssrc);
     return r;
 }
 
@@ -159,46 +179,113 @@ int stream_rtp_ip_discovery(stream_rtp_t *r, uint32_t ssrc,
     put_be16(req + 2, 70);  /* Length */
     put_be32(req + 4, ssrc);
 
-    for (int attempt = 0; attempt < 3; attempt++) {
-        if (send(r->fd, req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
-            slog("[rtp] IP discovery send failed: errno=%d\n", errno);
+    const int64_t deadline = mono_us() + 6000 * 1000LL;
+    int64_t next_send = 0;
+    unsigned ignored = 0;
+    while (mono_us() < deadline) {
+        int64_t now = mono_us();
+        if (now >= next_send) {
+            if (sendto(r->fd, req, sizeof(req), 0,
+                       (struct sockaddr *)&r->peer, sizeof(r->peer)) != (ssize_t)sizeof(req)) {
+                slog("[rtp] IP discovery send failed: errno=%d\n", errno);
+                return -1;
+            }
+            next_send = now + 1000 * 1000LL;
+        }
+
+        int64_t until = next_send < deadline ? next_send : deadline;
+        int wait_ms = (int)((until - now) / 1000LL);
+        if (wait_ms < 1) wait_ms = 1;
+        struct pollfd pfd = { .fd = r->fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr <= 0) continue;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            slog("[rtp] IP discovery socket error revents=%#x\n", pfd.revents);
             return -1;
         }
-        struct pollfd pfd = { .fd = r->fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, 2000);
-        if (pr <= 0) continue;
 
-        uint8_t resp[128];
-        ssize_t n = recv(r->fd, resp, sizeof(resp), 0);
-        if (n >= 74 && resp[0] == 0 && resp[1] == 2) {
-            memcpy(out_ip, resp + 8, 63);
-            out_ip[63] = '\0';
-            *out_port = (uint16_t)(((uint16_t)resp[72] << 8) | resp[73]);
-            slog("[rtp] IP discovery -> %s:%u\n", out_ip, (unsigned)*out_port);
-            return 0;
+        for (;;) {
+            uint8_t resp[256];
+            struct sockaddr_in src;
+            socklen_t src_len = sizeof(src);
+            memset(&src, 0, sizeof(src));
+            ssize_t n = recvfrom(r->fd, resp, sizeof(resp), MSG_DONTWAIT,
+                                 (struct sockaddr *)&src, &src_len);
+            if (n <= 0) break;
+            if (n >= 74 && resp[0] == 0 && resp[1] == 2) {
+                if (src.sin_addr.s_addr != r->peer.sin_addr.s_addr ||
+                    src.sin_port != r->peer.sin_port) {
+                    char sip[64] = {0};
+                    inet_ntop(AF_INET, &src.sin_addr, sip, sizeof(sip));
+                    slog("[rtp] IP discovery reply from %s:%u "
+                         "(configured port %u)\n",
+                         sip, (unsigned)ntohs(src.sin_port),
+                         (unsigned)ntohs(r->peer.sin_port));
+                }
+                memcpy(out_ip, resp + 8, 63);
+                out_ip[63] = '\0';
+                *out_port = (uint16_t)(((uint16_t)resp[72] << 8) | resp[73]);
+                slog("[rtp] IP discovery -> %s:%u\n", out_ip, (unsigned)*out_port);
+                if (connect(r->fd, (struct sockaddr *)&r->peer, sizeof(r->peer)) != 0) {
+                    slog("[rtp] UDP connect after discovery failed: errno=%d\n", errno);
+                    return -1;
+                }
+                return 0;
+            }
+            if (ignored++ < 3) {
+                unsigned type = (n >= 2) ? (((unsigned)resp[0] << 8) | resp[1]) : 0;
+                slog("[rtp] IP discovery ignored UDP packet len=%zd type=%u\n", n, type);
+            }
         }
     }
-    slog("[rtp] IP discovery timed out\n");
+    slog("[rtp] IP discovery timed out after 6s\n");
     return -1;
 }
 
-int stream_rtp_set_key(stream_rtp_t *r, const uint8_t key[32]) {
+int stream_rtp_set_key_mode(stream_rtp_t *r, const uint8_t key[32], int mode) {
     if (!r) return -1;
+    const EVP_AEAD *alg = mode == STREAM_RTP_MODE_XCHACHA20_POLY1305_RTPSIZE
+                              ? EVP_aead_xchacha20_poly1305()
+                              : EVP_aead_aes_256_gcm();
+    if (!alg || !key) return -1;
+    size_t nonce_len = EVP_AEAD_nonce_length(alg);
+    if (nonce_len != 12 && nonce_len != 24) return -1;
+
     pthread_mutex_lock(&r->tx_mtx);
     if (r->has_key) {
         EVP_AEAD_CTX_cleanup(&r->aead);
         r->has_key = 0;
     }
-    if (!EVP_AEAD_CTX_init(&r->aead, EVP_aead_aes_256_gcm(), key, 32, 16, NULL)) {
+    if (!EVP_AEAD_CTX_init(&r->aead, alg, key, 32, 16, NULL)) {
         pthread_mutex_unlock(&r->tx_mtx);
         slog("[rtp] EVP_AEAD_CTX_init failed\n");
         return -1;
     }
     r->has_key = 1;
+    r->aead_alg = alg;
+    r->aead_nonce_len = nonce_len;
+    r->aead_mode = mode;
     r->nonce_counter = 0;
     pthread_mutex_unlock(&r->tx_mtx);
-    slog("[rtp] aead_aes256_gcm_rtpsize key installed\n");
+    slog("[rtp] %s key installed\n",
+         mode == STREAM_RTP_MODE_XCHACHA20_POLY1305_RTPSIZE
+             ? "aead_xchacha20_poly1305_rtpsize"
+             : "aead_aes256_gcm_rtpsize");
     return 0;
+}
+
+int stream_rtp_set_key(stream_rtp_t *r, const uint8_t key[32]) {
+    return stream_rtp_set_key_mode(r, key, STREAM_RTP_MODE_AES256_GCM_RTPSIZE);
+}
+
+/* Discord appends the 4-byte counter little-endian on the wire, but both
+ * sides simply copy those bytes into the first four nonce bytes.  Our sender
+ * uses big-endian consistently for the bytes it appends; receivers copy them
+ * verbatim, so the on-wire byte order does not need to match another client. */
+static void rtp_make_nonce(size_t nonce_len, uint32_t counter, uint8_t *nonce) {
+    memset(nonce, 0, 24);
+    put_be32(nonce, counter);
+    (void)nonce_len;
 }
 
 /* Seal and send one RTP packet under aead_aes256_gcm_rtpsize:
@@ -224,14 +311,13 @@ static int rtp_send_packet(stream_rtp_t *r, uint8_t pt, int marker,
     }
 
     uint32_t ctr = ++r->nonce_counter;
-    uint8_t nonce[12];
-    memset(nonce, 0, sizeof(nonce));
-    put_be32(nonce, ctr);
+    uint8_t nonce[24];
+    rtp_make_nonce(r->aead_nonce_len, ctr, nonce);
 
     size_t ct_len = 0;
     int ok = EVP_AEAD_CTX_seal(&r->aead,
                                pkt + 12, &ct_len, sizeof(pkt) - 12 - 4,
-                               nonce, sizeof(nonce),
+                               nonce, r->aead_nonce_len,
                                payload, plen,
                                pkt, 12 /* AAD = RTP header */);
     if (!ok) {
@@ -443,15 +529,15 @@ static size_t rtcp_decrypt(stream_rtp_t *r, const uint8_t *in, size_t len,
                            uint8_t *out, size_t cap) {
     if (len < 8 + 16 + 4 || cap < 8) return 0;
     size_t ct_len = len - 8 - 4;
-    uint8_t nonce[12];
+    uint8_t nonce[24];
     memset(nonce, 0, sizeof(nonce));
     memcpy(nonce, in + len - 4, 4);
 
     size_t pt_len = 0;
     pthread_mutex_lock(&r->tx_mtx);
     int ok = r->has_key &&
-             EVP_AEAD_CTX_open(&r->aead, out + 8, &pt_len, cap - 8,
-                               nonce, sizeof(nonce),
+               EVP_AEAD_CTX_open(&r->aead, out + 8, &pt_len, cap - 8,
+                                nonce, r->aead_nonce_len,
                                in + 8, ct_len,
                                in, 8 /* AAD */);
     pthread_mutex_unlock(&r->tx_mtx);
@@ -565,6 +651,110 @@ int stream_rtp_poll_rtcp(stream_rtp_t *r) {
         if (n_nacks > 0) rtx_send_nacks(r, nacks, n_nacks);
     }
     return need_keyframe;
+}
+
+/* Discord's rtpsize transport AEAD protects, for RTP:
+ *   [fixed RTP header + CSRCs (+ 4-byte extension preamble if X)] as AAD,
+ *   [encrypted extension elements + encrypted RTP payload + 16-byte tag],
+ *   [4-byte nonce suffix].
+ * The extension preamble is authenticated in the clear, while the individual
+ * extension elements live inside the ciphertext.  RTCP keeps its first 8
+ * bytes clear and encrypts the feedback body. */
+static int rtp_clear_parts(const uint8_t *raw, size_t n, int *out_rtcp,
+                           size_t *out_base, size_t *out_aad, size_t *out_ext) {
+    *out_rtcp = 0;
+    *out_base = *out_aad = *out_ext = 0;
+    if (n < 12) return 0;
+    if (n >= 8 && raw[1] >= 200 && raw[1] <= 206) {
+        *out_rtcp = 1;
+        *out_base = *out_aad = 8;
+        return 1;
+    }
+    if ((raw[0] >> 6) != 2) return 0;
+    size_t base = 12u + (size_t)(raw[0] & 0x0f) * 4u;
+    if (base > n) return 0;
+    size_t ext = 0;
+    size_t aad = base;
+    if (raw[0] & 0x10) {
+        if (base + 4 > n) return 0;
+        ext = (((size_t)raw[base + 2] << 8) | raw[base + 3]) * 4u;
+        aad = base + 4;
+    }
+    if (aad + 16 + 4 > n) return 0;
+    if (ext > n - aad - 4 - 16) return 0;
+    *out_base = base;
+    *out_aad = aad;
+    *out_ext = ext;
+    return 1;
+}
+
+int stream_rtp_recv_plain(stream_rtp_t *r, uint8_t *out, size_t cap,
+                          size_t *out_len, int *is_rtcp) {
+    if (!r || r->fd < 0 || !out || !out_len) return -1;
+    *out_len = 0;
+    if (is_rtcp) *is_rtcp = 0;
+
+    uint8_t raw[2048];
+    ssize_t n = recv(r->fd, raw, sizeof(raw), MSG_DONTWAIT);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        return -1;
+    }
+    int rtcp = 0;
+    size_t base = 0, aad = 0, ext = 0;
+    if (!r->has_key || !rtp_clear_parts(raw, (size_t)n, &rtcp, &base, &aad, &ext))
+        return -1;
+    size_t ct_len = (size_t)n - aad - 4;
+    uint8_t body[2048];
+    if (ct_len > sizeof(body)) return -1;
+    uint8_t nonce[24];
+    memset(nonce, 0, sizeof(nonce));
+    memcpy(nonce, raw + (size_t)n - 4, 4);
+    size_t pt_len = 0;
+    pthread_mutex_lock(&r->tx_mtx);
+    int ok = EVP_AEAD_CTX_open(&r->aead, body, &pt_len, sizeof(body),
+                               nonce, r->aead_nonce_len,
+                               raw + aad, ct_len, raw, aad);
+    pthread_mutex_unlock(&r->tx_mtx);
+    if (!ok || pt_len < ext) return -1;
+    if (cap < base + (pt_len - ext)) return -1;
+    memcpy(out, raw, base);
+    if (ext) out[0] = (uint8_t)(out[0] & ~0x10u);
+    memcpy(out + base, body + ext, pt_len - ext);
+    *out_len = base + (pt_len - ext);
+    if (is_rtcp) *is_rtcp = rtcp;
+    return 1;
+}
+
+int stream_rtp_send_rtcp_plain(stream_rtp_t *r, const uint8_t *plain, size_t len) {
+    if (!r || !plain || len < 8 || len > 1400) return -1;
+    uint8_t pkt[8 + 1400 + 16 + 4];
+    memcpy(pkt, plain, 8);
+
+    pthread_mutex_lock(&r->tx_mtx);
+    if (!r->has_key || r->fd < 0) {
+        pthread_mutex_unlock(&r->tx_mtx);
+        return -1;
+    }
+    uint32_t ctr = ++r->nonce_counter;
+    uint8_t nonce[24];
+    rtp_make_nonce(r->aead_nonce_len, ctr, nonce);
+
+    size_t ct_len = 0;
+    int ok = EVP_AEAD_CTX_seal(&r->aead,
+                               pkt + 8, &ct_len, sizeof(pkt) - 8 - 4,
+                               nonce, r->aead_nonce_len,
+                               plain + 8, len - 8,
+                               pkt, 8);
+    if (!ok) {
+        pthread_mutex_unlock(&r->tx_mtx);
+        return -1;
+    }
+    memcpy(pkt + 8 + ct_len, nonce, 4);
+    size_t total = 8 + ct_len + 4;
+    ssize_t sent = send(r->fd, pkt, total, 0);
+    pthread_mutex_unlock(&r->tx_mtx);
+    return (sent == (ssize_t)total) ? 0 : -1;
 }
 
 void stream_rtp_take_stats(stream_rtp_t *r, stream_rtp_stats_t *out) {

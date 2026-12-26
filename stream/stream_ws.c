@@ -151,6 +151,11 @@ static int tls_open(const char *tag, const char *host, uint16_t port,
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    /* Belt-and-braces with the process-wide SIGPIPE ignore: a closed peer
+     * must return EPIPE here, never terminate the payload. */
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
     struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -245,8 +250,14 @@ stream_ws_t *stream_ws_connect(const char *host, uint16_t port, const char *path
     return ws;
 }
 
+static int ws_send_frame(stream_ws_t *ws, uint8_t op, const uint8_t *data, size_t len);
+
 void stream_ws_close(stream_ws_t *ws) {
     if (!ws) return;
+    if (!ws->closed && ws->ssl) {
+        uint8_t code[2] = { 0x03, 0xE8 }; /* 1000: normal closure */
+        ws_send_frame(ws, WS_OP_CLOSE, code, sizeof(code));
+    }
     ws->closed = 1;
     if (ws->ssl) {
         SSL_shutdown(ws->ssl);

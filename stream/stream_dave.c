@@ -18,12 +18,15 @@ struct stream_dave {
     pthread_mutex_t mtx;
     DAVESessionHandle sess;
     DAVEEncryptorHandle enc;
+    DAVEDecryptorHandle dec;
     DAVEKeyRatchetHandle ratchet;
+    DAVEKeyRatchetHandle remote_ratchet;
 
     uint16_t protocol_version;
     uint16_t active_version;
     uint64_t group_id;
     char self_user_id[64];
+    char remote_user_id[64];
     uint32_t video_ssrc;
     uint32_t audio_ssrc;
 
@@ -63,10 +66,29 @@ static int pending_take(stream_dave_t *d, uint16_t id, uint16_t *out_ver) {
     return 0;
 }
 
+static void update_decryptor_ratchet_locked(stream_dave_t *d) {
+    if (!d->dec || !d->remote_user_id[0]) return;
+    if (d->protocol_version == 0) {
+        daveDecryptorTransitionToPassthroughMode(d->dec, true);
+        return;
+    }
+    /* In E2EE mode never leave the decryptor in passthrough: encrypted bytes
+     * must not reach the decoder just because the sender's ratchet is not
+     * available yet. */
+    daveDecryptorTransitionToPassthroughMode(d->dec, false);
+    DAVEKeyRatchetHandle nr = daveSessionGetKeyRatchet(d->sess, d->remote_user_id);
+    if (!nr) return; /* still waiting for the sender's MLS credentials */
+    daveDecryptorTransitionToKeyRatchet(d->dec, nr);
+    daveDecryptorTransitionToPassthroughMode(d->dec, false);
+    if (d->remote_ratchet && d->remote_ratchet != nr) daveKeyRatchetDestroy(d->remote_ratchet);
+    d->remote_ratchet = nr;
+}
+
 static void update_encryptor_ratchet_locked(stream_dave_t *d, uint16_t ver) {
     if (ver == 0) {
         daveEncryptorSetPassthroughMode(d->enc, true);
         d->active_version = 0;
+        update_decryptor_ratchet_locked(d);
         slog("[dave] encryptor -> passthrough (v0)\n");
         return;
     }
@@ -81,6 +103,7 @@ static void update_encryptor_ratchet_locked(stream_dave_t *d, uint16_t ver) {
     d->ratchet = nr;
     daveEncryptorSetPassthroughMode(d->enc, false);
     d->active_version = ver;
+    update_decryptor_ratchet_locked(d);
     slog("[dave] encryptor -> E2EE ACTIVE (v%u)\n", (unsigned)ver);
 }
 
@@ -90,7 +113,8 @@ stream_dave_t *stream_dave_create(void) {
     pthread_mutex_init(&d->mtx, NULL);
     d->sess = daveSessionCreate(NULL, NULL, dave_mls_fail_cb, d);
     d->enc  = daveEncryptorCreate();
-    if (!d->sess || !d->enc) {
+    d->dec  = daveDecryptorCreate();
+    if (!d->sess || !d->enc || !d->dec) {
         stream_dave_destroy(d);
         return NULL;
     }
@@ -103,11 +127,15 @@ stream_dave_t *stream_dave_create(void) {
 void stream_dave_destroy(stream_dave_t *d) {
     if (!d) return;
     pthread_mutex_lock(&d->mtx);
+    if (d->dec) daveDecryptorDestroy(d->dec);
     if (d->enc) daveEncryptorDestroy(d->enc);
     if (d->ratchet) daveKeyRatchetDestroy(d->ratchet);
+    if (d->remote_ratchet) daveKeyRatchetDestroy(d->remote_ratchet);
     if (d->sess) daveSessionDestroy(d->sess);
+    d->dec = NULL;
     d->enc = NULL;
     d->ratchet = NULL;
+    d->remote_ratchet = NULL;
     d->sess = NULL;
     pthread_mutex_unlock(&d->mtx);
     pthread_mutex_destroy(&d->mtx);
@@ -143,6 +171,7 @@ static void reinit_locked(stream_dave_t *d, uint8_t **out_kp, size_t *out_kp_len
         d->active_version = 0;
         slog("[dave] session reset (passthrough v0)\n");
     }
+    update_decryptor_ratchet_locked(d);
 }
 
 int stream_dave_init(stream_dave_t *d,
@@ -163,6 +192,7 @@ int stream_dave_init(stream_dave_t *d,
     if (video_ssrc) daveEncryptorAssignSsrcToCodec(d->enc, video_ssrc, DAVE_CODEC_H264);
     if (audio_ssrc) daveEncryptorAssignSsrcToCodec(d->enc, audio_ssrc, DAVE_CODEC_OPUS);
     daveEncryptorSetPassthroughMode(d->enc, true);
+    if (d->dec) daveDecryptorTransitionToPassthroughMode(d->dec, true);
     d->active_version = 0;
 
     reinit_locked(d, out_kp, out_kp_len);
@@ -346,4 +376,25 @@ uint16_t stream_dave_active_version(stream_dave_t *d) {
     uint16_t v = d->active_version;
     pthread_mutex_unlock(&d->mtx);
     return v;
+}
+
+void stream_dave_set_remote_user(stream_dave_t *d, const char *user_id) {
+    if (!d) return;
+    pthread_mutex_lock(&d->mtx);
+    if (user_id) snprintf(d->remote_user_id, sizeof(d->remote_user_id), "%s", user_id);
+    else d->remote_user_id[0] = '\0';
+    update_decryptor_ratchet_locked(d);
+    pthread_mutex_unlock(&d->mtx);
+}
+
+int stream_dave_decrypt(stream_dave_t *d, int is_video,
+                        const uint8_t *in, size_t in_len,
+                        uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (!d || !in || !out || !out_len) return -1;
+    pthread_mutex_lock(&d->mtx);
+    DAVEMediaType mt = is_video ? DAVE_MEDIA_TYPE_VIDEO : DAVE_MEDIA_TYPE_AUDIO;
+    DAVEDecryptorResultCode rc = daveDecryptorDecrypt(d->dec, mt, in, in_len,
+                                                      out, out_cap, out_len);
+    pthread_mutex_unlock(&d->mtx);
+    return (rc == DAVE_DECRYPTOR_RESULT_CODE_SUCCESS) ? 0 : -(int)rc;
 }

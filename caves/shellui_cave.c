@@ -51,6 +51,7 @@ struct shellui_ctx {
     uint32_t ident_seq;             /* 0x1a0: incremented after each capture */
     uint32_t ident_len;             /* 0x1a4: bytes in the buffer at IDENT_OFF */
     uint32_t ident_stale;           /* 0x1a8: messages sent with an old token, replaced */
+    uint32_t gw_ready;              /* 0x1ac: payload's Go Live gateway reached READY */
 };
 
 /* Capture buffer past the trampolines; must match SH_IDENT_OFF/SH_IDENT_CAP in src/main.c */
@@ -123,6 +124,12 @@ void hook_keep_alive(void *self) {
 }
 
 /* Hook 6: MessagesAccessorImpl.GetDiscordAccessToken (13.20 0xab40) */
+static inline uint64_t cave_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 __attribute__((used))
 void hook_get_token(void *self, void *cancel_tok) {
     (void)cancel_tok;
@@ -130,12 +137,27 @@ void hook_get_token(void *self, void *cancel_tok) {
     if (!self) return;
     g_ctx.last_accessor = (uint64_t)self;
 
+    /* The native voice daemon must not authenticate before the payload's own
+     * Go Live/Rich Presence gateway has reached READY; two simultaneous
+     * IDENTIFYs with one token can revoke the session before we get READY.
+     * Wait briefly for the payload to set gw_ready (it usually takes ~4 s). */
+    if (!g_ctx.gw_ready) {
+        uint64_t start = cave_rdtsc();
+        while (!g_ctx.gw_ready && (cave_rdtsc() - start) < 20000000000ULL) { }
+    }
+
     fn_mono_domain_get dom_get = (fn_mono_domain_get)g_ctx.mono_domain_get;
     fn_mono_string_new str_new = (fn_mono_string_new)g_ctx.mono_string_new;
     fn_mono_gc_wbarrier wb     = (fn_mono_gc_wbarrier)g_ctx.mono_gc_wbarrier;
 
     void *dom = dom_get();
-    void *m_tok  = str_new(dom, (const char *)g_ctx.token);
+    /* If the payload gateway did not become READY within the wait budget,
+     * fall back to the real token instead of handing the native client an
+     * empty credential.  An empty token silently breaks voice and chat until
+     * the next ShellUI reload and is much worse than the rare two-IDENTIFY
+     * race the wait is guarding against. */
+    const char *tp = (const char *)g_ctx.token;
+    void *m_tok  = str_new(dom, tp);
     void *m_type = str_new(dom, (const char *)g_ctx.token_type);
 
     uint8_t *p = (uint8_t *)self;

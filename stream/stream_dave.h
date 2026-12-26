@@ -63,6 +63,17 @@ int stream_dave_encrypt(stream_dave_t *d, int is_video, uint32_t ssrc,
                         const uint8_t *in, size_t in_len,
                         uint8_t *out, size_t out_cap, size_t *out_len);
 
+/* Select the remote sender whose media this session decrypts (the stream
+ * owner for a watched Go Live stream). The ratchet is refreshed whenever the
+ * MLS epoch changes. */
+void stream_dave_set_remote_user(stream_dave_t *d, const char *user_id);
+
+/* Decrypt one DAVE media frame (a whole H.264 access unit or one Opus packet).
+ * Returns 0 on success. In passthrough mode (v0) frames are copied. */
+int stream_dave_decrypt(stream_dave_t *d, int is_video,
+                        const uint8_t *in, size_t in_len,
+                        uint8_t *out, size_t out_cap, size_t *out_len);
+
 /* Current protocol version (0 = passthrough, 1 = DAVE E2EE active). */
 uint16_t stream_dave_active_version(stream_dave_t *d);
 

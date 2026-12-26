@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Watching · Discord NG</title>
+<style>
+:root{--bg:#0b0d10;--surface:#15181c;--raised:#1d2126;--line:#2b3138;--text:#f2f3f5;--muted:#a3a7ae;--faint:#6d7079;--accent:#5865f2;--live:#f23f43;--warn:#f0b232}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:14px 12px 32px}
+header{display:flex;align-items:center;gap:12px;margin:2px 2px 12px;min-width:0}
+header a.back{color:var(--muted);text-decoration:none;font-size:14px;white-space:nowrap}
+header a.back:hover{color:var(--text)}
+.who{min-width:0;flex:1}
+.who b{display:block;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who small{color:var(--muted);font-size:12px}
+.stage{position:relative;background:#000;border:1px solid var(--line);border-radius:14px;overflow:hidden;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center}
+video{width:100%;height:100%;background:#000;display:block}
+.overlay{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:rgba(4,6,9,.72);padding:20px;text-align:center}
+.overlay.show{display:flex}
+.overlay h2{margin:0;font-size:19px}
+.overlay p{margin:0;color:var(--muted);max-width:42ch}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:11px;padding:13px 20px;font:inherit;font-weight:650;cursor:pointer;background:var(--accent);color:#fff}
+.btn:hover{filter:brightness(1.08)}
+.btn.quiet{background:var(--raised);color:var(--text);border:1px solid var(--line);font-weight:500;padding:10px 14px}
+.btn.quiet.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn:disabled{opacity:.5;cursor:default}
+.spinner{width:30px;height:30px;border-radius:50%;border:3px solid rgba(255,255,255,.18);border-top-color:#fff;animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px;color:var(--muted);font-size:13px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--faint);flex:none}
+.dot.live{background:var(--live);box-shadow:0 0 0 4px rgba(242,63,67,.22)}
+.dot.warn{background:var(--warn)}
+.bar .spacer{flex:1}
+.volbar{display:flex;align-items:center;gap:10px;margin-top:8px;color:var(--muted);font-size:13px}
+.volbar input[type=range]{flex:1;min-width:80px;accent-color:var(--accent)}
+.volbar .btn{padding:8px 12px}
+.note{display:none;margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(240,178,50,.1);border:1px solid rgba(240,178,50,.35);color:#f4d58b;font-size:13px}
+.note.show{display:block}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="back" id="back" href="/">← Discord NG</a>
+    <div class="who"><b id="title">Connecting…</b><small id="sub">Starting the stream on your PS5</small></div>
+  </header>
+  <div class="stage" id="stage">
+    <video id="video" controls playsinline autoplay></video>
+    <div class="overlay" id="overlay">
+      <div class="spinner" id="spin"></div>
+      <h2 id="ovTitle">Connecting…</h2>
+      <p id="ovText">The PS5 is decoding the Discord stream.</p>
+      <button class="btn" id="playBtn" style="display:none">Tap to play</button>
+      <button class="btn quiet" id="playMuteBtn" style="display:none">Watch without sound</button>
+      <button class="btn quiet" id="retryBtn" style="display:none">Try again</button>
+    </div>
+  </div>
+  <div class="bar">
+    <span class="dot" id="dot"></span>
+    <span id="status">Connecting…</span>
+    <span class="spacer"></span>
+    <button class="btn quiet" id="tvBtn">Show on PS5</button>
+    <button class="btn quiet" id="pipBtn">PiP</button>
+    <button class="btn quiet" id="fs">Fullscreen</button>
+  </div>
+  <div class="volbar">
+    <button class="btn quiet" id="muteBtn">Mute</button>
+    <input type="range" id="vol" min="0" max="100" step="1" value="80">
+    <span id="volVal">80%</span>
+  </div>
+  <div class="note" id="tvNote">Sending the picture to the PS5 PiP window. Keep this page open while watching.</div>
+  <div class="note" id="noAudio">This stream has no audio track, or this browser cannot play Opus in MP4. Playback will be video-only.</div>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  const key = params.get('key') || '';
+  const video = $('video');
+  const overlay = $('overlay');
+  let info = null;
+  let stopped = false;
+  let sessionStarted = false;
+  const noAudioParam = params.get('noaudio') === '1';
+  let sid = 0;
+  let vq = null, aq = null;
+  let tvOn = false, tvTimer = null, tvBusy = false;
+  const tvCanvas = document.createElement('canvas');
+  tvCanvas.width = 640;
+  tvCanvas.height = 360;
+  const tvCtx = tvCanvas.getContext('2d');
+  let volumeReady = false, volHoldUntil = 0, suppressVolumeChange = 0;
+  let nativeActive = false, nativeLive = false, nativeAvailable = false, pipEnabled = true;
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const post = (url, opts) => fetch(url, Object.assign({method:'POST'}, opts || {}));
+
+  function setStatus(text, cls) {
+    $('status').textContent = text;
+    $('dot').className = 'dot' + (cls ? ' ' + cls : '');
+  }
+  function showOverlay(title, text, opts) {
+    opts = opts || {};
+    $('ovTitle').textContent = title;
+    $('ovText').textContent = text;
+    $('spin').style.display = opts.spin === false ? 'none' : '';
+    $('playBtn').style.display = opts.play ? '' : 'none';
+    $('playMuteBtn').style.display = opts.mute ? '' : 'none';
+    $('retryBtn').style.display = opts.retry ? '' : 'none';
+    overlay.classList.add('show');
+  }
+  function hideOverlay() { overlay.classList.remove('show'); }
+  function fail(title, text) {
+    stopped = true;
+    stopTv(true);
+    setStatus(title, 'warn');
+    showOverlay(title, text, {spin:false, retry:true});
+    if (sessionStarted) {
+      try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {}
+    }
+  }
+
+  function stopTv(clear) {
+    if (tvTimer) { clearInterval(tvTimer); tvTimer = null; }
+    const was = tvOn;
+    tvOn = false;
+    $('tvBtn').classList.remove('on');
+    $('tvBtn').textContent = 'Show on PS5';
+    $('tvNote').classList.remove('show');
+    if (clear && was) {
+      try { fetch('/api/pip/clear', {method:'POST'}).catch(() => {}); } catch (e) {}
+    }
+  }
+
+  function tvClearBeacon() {
+    if (!tvOn) return;
+    try { navigator.sendBeacon('/api/pip/clear'); } catch (e) {}
+  }
+
+  function tvFailed(text) {
+    stopTv(true);
+    setStatus(text, 'warn');
+  }
+
+  function tvFrame() {
+    if (!tvOn || tvBusy || stopped || !vq || !video.videoWidth || video.readyState < 2) return;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const scale = Math.min(tvCanvas.width / vw, tvCanvas.height / vh);
+    const dw = Math.max(1, Math.round(vw * scale));
+    const dh = Math.max(1, Math.round(vh * scale));
+    try {
+      tvCtx.fillStyle = '#000';
+      tvCtx.fillRect(0, 0, tvCanvas.width, tvCanvas.height);
+      tvCtx.drawImage(video, (tvCanvas.width - dw) / 2, (tvCanvas.height - dh) / 2, dw, dh);
+    } catch (e) {
+      tvFailed('Could not capture video for the PS5 PiP.');
+      return;
+    }
+    tvBusy = true;
+    try {
+      tvCanvas.toBlob(blob => {
+        if (!blob || !tvOn) { tvBusy = false; return; }
+        fetch('/api/pip/upload', {method:'POST', headers:{'Content-Type':'image/jpeg'}, body:blob})
+          .then(r => { if (!r.ok) throw new Error('pip upload failed'); })
+          .catch(() => {})
+          .then(() => { tvBusy = false; });
+      }, 'image/jpeg', 0.55);
+    } catch (e) {
+      tvBusy = false;
+      tvFailed('Could not encode video for the PS5 PiP.');
+    }
+  }
+
+  function concat(a, b) {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0); out.set(b, a.length);
+    return out;
+  }
+  function joinBoxes(boxes) {
+    let n = 0;
+    for (const b of boxes) n += b.length;
+    const out = new Uint8Array(n);
+    let off = 0;
+    for (const b of boxes) { out.set(b, off); off += b.length; }
+    return out;
+  }
+
+  /* The server sends complete top-level boxes, but an HTTP body chunk can
+   * split or combine them.  Reassemble init (ftyp+moov) and each moof+mdat
+   * before handing them to MSE. */
+  function boxParser(onInit, onMedia) {
+    let buf = new Uint8Array(0);
+    let initBoxes = [], mediaBoxes = [];
+    return chunk => {
+      buf = concat(buf, chunk);
+      for (;;) {
+        if (buf.length < 8) return;
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        let size = dv.getUint32(0);
+        const type = String.fromCharCode(buf[4], buf[5], buf[6], buf[7]);
+        let header = 8;
+        if (size === 1) {
+          if (buf.length < 16) return;
+          size = dv.getUint32(8) * 0x100000000 + dv.getUint32(12);
+          header = 16;
+        }
+        if (size === 0) { return; }
+        if (size < header) throw new Error('Invalid MP4 box');
+        if (buf.length < size) return;
+        const box = buf.slice(0, size);
+        buf = buf.slice(size);
+        if (type === 'ftyp' || type === 'moov') {
+          initBoxes.push(box);
+          if (type === 'moov') { onInit(joinBoxes(initBoxes)); initBoxes = []; }
+        } else if (type === 'moof') {
+          mediaBoxes = [box];
+        } else if (type === 'mdat') {
+          mediaBoxes.push(box);
+          if (mediaBoxes.length === 2) { onMedia(joinBoxes(mediaBoxes)); mediaBoxes = []; }
+        }
+      }
+    };
+  }
+
+  class SourceQueue {
+    constructor(sb) {
+      this.sb = sb;
+      this.q = [];
+      this.busy = false;
+      this.failed = false;
+      this.sb.addEventListener('updateend', () => { this.busy = false; this.trim(); this.pump(); });
+    }
+    push(buf) {
+      if (this.failed) return;
+      if (this.q.length > 180) this.q.splice(0, this.q.length - 180);
+      this.q.push(buf);
+      this.pump();
+    }
+    pump() {
+      if (this.busy || this.sb.updating || !this.q.length) return;
+      this.busy = true;
+      const buf = this.q.shift();
+      try {
+        this.sb.appendBuffer(buf);
+      } catch (e) {
+        this.busy = false;
+        if (e && e.name === 'QuotaExceededError') {
+          this.q.unshift(buf);
+          this.trim(true);
+          setTimeout(() => this.pump(), 150);
+        } else {
+          console.error(e);
+          this.q.unshift(buf);
+          this.failed = true;
+          fail('Playback error', 'The browser rejected a media segment.');
+        }
+      }
+    }
+    trim(force) {
+      try {
+        if (this.sb.updating || !this.sb.buffered.length) return;
+        const ct = video.currentTime;
+        const start = this.sb.buffered.start(0);
+        const end = this.sb.buffered.end(this.sb.buffered.length - 1);
+        if (force) {
+          if (ct - start > 1) this.sb.remove(start, ct - 1);
+          return;
+        }
+        if (end - ct > 15) {
+          if (!video.paused) video.currentTime = end - 2.5;
+        }
+        if (end - start > 30 && ct - start > 8) this.sb.remove(start, ct - 5);
+      } catch (e) {}
+    }
+  }
+
+  async function fetchStream(url, queue, label) {
+    const res = await fetch(url, {cache:'no-store'});
+    if (!res.ok || !res.body) throw new Error(label + ' stream unavailable');
+    const reader = res.body.getReader();
+    let initDone = false;
+    const parse = boxParser(
+      init => { initDone = true; queue.push(init); },
+      media => { if (initDone) queue.push(media); }
+    );
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      if (stopped) break;
+      parse(value);
+    }
+    return true;
+  }
+
+  async function getInfo() {
+    const r = await fetch('/api/watch/info', {cache:'no-store'});
+    if (!r.ok) throw new Error('Cannot reach the PS5');
+    return r.json();
+  }
+
+  async function startWatch() {
+    if (!key) { fail('No stream selected', 'Open a stream from the Discord NG panel.'); return; }
+    for (let attempt = 0; attempt < 20; attempt++) {
+      if (stopped) return;
+      const r = await post('/api/watch/start?key=' + encodeURIComponent(key));
+      let d = {};
+      try { d = await r.json(); } catch (e) {}
+      if (r.ok && d.ok) {
+        sid = d.sid || 0;
+        sessionStarted = true;
+        if (stopped) {
+          try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {}
+          return;
+        }
+        break;
+      }
+      if (d && d.busy) { await sleep(500); continue; }
+      if (d && d.retry) { await sleep(500); continue; }
+      fail('Cannot watch', (d && d.error) || 'The PS5 could not start this stream.');
+      return;
+    }
+    if (!sessionStarted) {
+      fail('Cannot watch', 'The previous watch or viewer did not finish closing. Try again.');
+      return;
+    }
+
+    setStatus('Waiting for the first keyframe…');
+    showOverlay('Connecting…', 'The PS5 is joining the stream and waiting for a keyframe.', {spin:true});
+    let waited = 0;
+    const infoSince = performance.now();
+    for (;;) {
+      if (stopped) return;
+      info = await getInfo();
+      /* Another tab or a native-menu watch can replace this session.  The
+       * server's queues and /api/watch/info are global, so this page must not
+       * attach its media requests to somebody else's session. */
+      if (sid && info.sid && info.sid !== sid) {
+        fail('Watch replaced', 'Another viewer started a different watch on this PS5.');
+        return;
+      }
+      if (info.ready) break;
+      if (info.error) { fail('Cannot watch', info.error); return; }
+      if (!info.active && waited > 2) { fail('Stream ended', 'The watch session is no longer active.'); return; }
+      if (performance.now() - infoSince > 25000) {
+        fail('Stream did not start', 'The stream server did not finish the RTP handshake. Check discord-ng.log.');
+        return;
+      }
+      await sleep(200);
+      waited += 0.2;
+    }
+
+    const name = info.name || 'Discord stream';
+    $('title').textContent = name;
+    $('sub').textContent = 'Streaming through your PS5';
+    document.title = 'Watching ' + name + ' · Discord NG';
+
+    const videoMime = 'video/mp4; codecs="' + info.codec + '"';
+    if (!window.MediaSource || !MediaSource.isTypeSupported(videoMime)) {
+      fail('Playback unsupported', 'This browser cannot decode H.264 in MP4. Try Chrome or Edge.');
+      return;
+    }
+    const audioMime = 'audio/mp4; codecs="opus"';
+    let wantAudio = !noAudioParam && MediaSource.isTypeSupported(audioMime);
+    if (wantAudio && !info.audio) {
+      /* The server reports audio only after the first Opus fragment exists.
+       * Adding an empty audio SourceBuffer makes Chromium wait forever when
+       * play() is called, so give a real audio track a short head start and
+       * otherwise stay video-only. */
+      const until = performance.now() + 1500;
+      while (wantAudio && performance.now() < until) {
+        await sleep(100);
+        try {
+          const ni = await getInfo();
+          if (sid && ni.sid && ni.sid !== sid) break;
+          info = ni;
+          if (ni.audio) break;
+          if (!ni.active || ni.error) break;
+        } catch (e) {
+          break;
+        }
+      }
+      wantAudio = !!info.audio;
+    }
+    if (!wantAudio && !noAudioParam) $('noAudio').classList.add('show');
+
+    const ms = new MediaSource();
+    video.src = URL.createObjectURL(ms);
+    await new Promise((resolve, reject) => {
+      ms.addEventListener('sourceopen', resolve, {once:true});
+      setTimeout(() => reject(new Error('MediaSource did not open')), 5000);
+    });
+
+    const vsb = ms.addSourceBuffer(videoMime);
+    vq = new SourceQueue(vsb);
+    let asb = null;
+    if (wantAudio) {
+      try {
+        asb = ms.addSourceBuffer(audioMime);
+        aq = new SourceQueue(asb);
+      } catch (e) {
+        asb = null; aq = null;
+        $('noAudio').classList.add('show');
+      }
+    }
+    const dropAudio = () => {
+      if (aq) aq.failed = true;
+      if (asb) {
+        try {
+          if (ms.readyState === 'open') ms.removeSourceBuffer(asb);
+        } catch (e) {}
+        asb = null;
+      }
+      aq = null;
+      $('noAudio').classList.add('show');
+    };
+
+    setStatus('Live', 'live');
+    showOverlay('Tap to play', 'Playback is ready.',
+                {spin:false, play:true, mute: wantAudio});
+
+    fetchStream('/api/watch/video.m4s', vq, 'Video').then(() => {
+      stopTv(true);
+      if (!stopped) {
+        setStatus('Stream ended', 'warn');
+        showOverlay('Stream ended', 'The streamer stopped Go Live or the PS5 closed the viewer.', {spin:false});
+      }
+    }).catch(e => {
+      stopTv(true);
+      if (!stopped) {
+        console.error(e);
+        setStatus('Video stream interrupted', 'warn');
+        showOverlay('Video stream interrupted', 'The PS5 stopped serving the stream.', {spin:false});
+      }
+    });
+    if (asb) {
+      fetchStream('/api/watch/audio.m4s', aq, 'Audio').catch(e => {
+        if (!stopped) {
+          console.error(e);
+          setStatus('Audio unavailable - playing video only', 'warn');
+          dropAudio();
+        }
+      });
+    }
+
+    try { await video.play(); hideOverlay(); }
+    catch (e) { /* overlay already says Tap to play */ }
+
+    video.addEventListener('playing', () => { hideOverlay(); setStatus('Live', 'live'); });
+    video.addEventListener('waiting', () => { if (!stopped) setStatus('Buffering…', ''); });
+    video.addEventListener('timeupdate', () => { video.dataset.time = video.currentTime.toFixed(2); });
+  }
+
+  $('playBtn').onclick = async () => {
+    try { await video.play(); hideOverlay(); }
+    catch (e) { $('ovText').textContent = 'The browser blocked playback. Tap play again.'; }
+  };
+  $('playMuteBtn').onclick = () => {
+    const p = new URLSearchParams(location.search);
+    p.set('noaudio', '1');
+    location.search = p.toString();
+  };
+  $('retryBtn').onclick = () => location.reload();
+
+  function updateVolUI() {
+    const pct = Math.round(video.volume * 100);
+    $('vol').value = pct;
+    $('volVal').textContent = pct + '%';
+    $('muteBtn').textContent = video.muted ? 'Unmute' : 'Mute';
+  }
+  function pushVolume() {
+    const v = Math.round(video.volume * 100);
+    fetch('/api/overlay?volume=' + v + '&muted=' + (video.muted ? 1 : 0), {method:'POST'}).catch(() => {});
+  }
+  function applyRemoteVolume(o) {
+    if (!o || performance.now() < volHoldUntil) return;
+    const nv = (typeof o.volume === 'number') ? Math.max(0, Math.min(100, o.volume)) / 100 : video.volume;
+    const nm = (typeof o.muted === 'boolean') ? o.muted : video.muted;
+    if (Math.abs(nv - video.volume) <= 0.005 && nm === video.muted) return;
+    suppressVolumeChange = performance.now() + 300;
+    video.volume = nv;
+    video.muted = nm;
+    updateVolUI();
+  }
+  function applyNativeStatus(o) {
+    if (!o) return;
+    const active = !!o.native_pip;
+    const live = active && !!o.pip_active;
+    const avail = !!o.native_available;
+    const pipOn = o.pip_enabled !== false;
+    if (active === nativeActive && live === nativeLive && avail === nativeAvailable && pipOn === pipEnabled) return;
+    nativeActive = active;
+    nativeLive = live;
+    nativeAvailable = avail;
+    pipEnabled = pipOn;
+    if (live && tvOn) stopTv(false);
+    const b = $('tvBtn');
+    b.disabled = live || !pipOn;
+    b.textContent = live ? 'PS5 PiP' : (pipOn ? 'Show on PS5' : 'PS5 PiP off');
+    b.title = live ? 'The PS5 is decoding this stream natively.'
+      : (active ? 'The native PS5 frame source stalled; use the browser relay fallback.'
+        : (pipOn ? (avail ? 'Start the browser relay fallback for the PS5 PiP.'
+                          : 'The PS5 native decoder is unavailable here; use the browser relay.')
+                 : 'Stream PiP is disabled in the PS5 Voice Overlay menu.'));
+  }
+  async function pollVolume() {
+    if (performance.now() < volHoldUntil) return;
+    try {
+      const r = await fetch('/api/overlay', {cache:'no-store'});
+      if (!r.ok) return;
+      const o = await r.json();
+      if (performance.now() < volHoldUntil) return;
+      applyRemoteVolume(o);
+      applyNativeStatus(o);
+      volumeReady = true;
+      updateVolUI();
+    } catch (e) {}
+  }
+  video.addEventListener('volumechange', () => {
+    updateVolUI();
+    if (performance.now() < suppressVolumeChange) return;
+    if (!volumeReady) return;
+    volHoldUntil = performance.now() + 1500;
+    pushVolume();
+  });
+  $('vol').oninput = () => {
+    const v = Math.max(0, Math.min(100, parseInt($('vol').value, 10))) / 100;
+    volHoldUntil = performance.now() + 1500;
+    if (video.muted) video.muted = false;
+    video.volume = v;
+    $('volVal').textContent = Math.round(v * 100) + '%';
+  };
+  $('muteBtn').onclick = () => {
+    volHoldUntil = performance.now() + 1500;
+    video.muted = !video.muted;
+    updateVolUI();
+  };
+  pollVolume();
+  setInterval(pollVolume, 1000);
+
+  $('fs').onclick = () => {
+    const el = video;
+    if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+    else if (el.webkitEnterFullscreen) el.webkitEnterFullscreen();
+  };
+  $('tvBtn').onclick = () => {
+    if (nativeLive) return;
+    if (tvOn) { stopTv(true); return; }
+    if (!vq) { setStatus('Playback is not ready yet', 'warn'); return; }
+    tvOn = true;
+    $('tvBtn').classList.add('on');
+    $('tvBtn').textContent = 'Hide from PS5';
+    $('tvNote').classList.add('show');
+    tvTimer = setInterval(tvFrame, 150);
+    tvFrame();
+  };
+  $('pipBtn').onclick = async () => {
+    try {
+      if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return; }
+      if (video.requestPictureInPicture) { await video.requestPictureInPicture(); return; }
+      if (video.webkitSetPresentationMode) { video.webkitSetPresentationMode('picture-in-picture'); return; }
+      setStatus('Picture-in-Picture is not supported here', 'warn');
+    } catch (e) {
+      setStatus('Picture-in-Picture is not available', 'warn');
+    }
+  };
+  $('back').onclick = () => {
+    stopped = true;
+    if (tvOn) tvClearBeacon();
+    stopTv(false);
+    if (sessionStarted) {
+      try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {}
+    }
+  };
+
+  addEventListener('pagehide', () => {
+    stopped = true;
+    if (tvOn) tvClearBeacon();
+    stopTv(false);
+    if (sessionStarted) { try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {} }
+  });
+  addEventListener('beforeunload', () => {
+    stopped = true;
+    if (tvOn) tvClearBeacon();
+    stopTv(false);
+    if (sessionStarted) { try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {} }
+  });
+
+  startWatch().catch(e => {
+    console.error(e);
+    fail('Cannot watch', (e && e.message) || 'Unexpected error');
+  });
+})();
+</script>
+</body>
+</html>
