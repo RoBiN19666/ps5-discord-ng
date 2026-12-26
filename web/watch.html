@@ -269,9 +269,9 @@ video{width:100%;height:100%;background:#000;display:block}
           if (ct - start > 1) this.sb.remove(start, ct - 1);
           return;
         }
-        if (end - ct > 15) {
-          if (!video.paused) video.currentTime = end - 2.5;
-        }
+        /* Never seek live playback from updateend.  Jumping video.currentTime
+         * forward while the audio track lags was the cause of the ~10 s
+         * "infinite buffering" stalls; trimming old data below is enough. */
         if (end - start > 30 && ct - start > 8) this.sb.remove(start, ct - 5);
       } catch (e) {}
     }
@@ -450,7 +450,40 @@ video{width:100%;height:100%;background:#000;display:block}
 
     video.addEventListener('playing', () => { hideOverlay(); setStatus('Live', 'live'); });
     video.addEventListener('waiting', () => { if (!stopped) setStatus('Buffering…', ''); });
-    video.addEventListener('timeupdate', () => { video.dataset.time = video.currentTime.toFixed(2); });
+    let lastAdvance = performance.now(), lastCt = -1;
+    video.addEventListener('timeupdate', () => {
+      video.dataset.time = video.currentTime.toFixed(2);
+      if (Math.abs(video.currentTime - lastCt) > 0.2) {
+        lastCt = video.currentTime;
+        lastAdvance = performance.now();
+      }
+    });
+    /* A lost Opus packet leaves a hole in the audio SourceBuffer.  MSE then
+     * waits at that hole forever, which looks like an infinite buffering
+     * spinner.  If the element has not advanced for 4 s and audio is not
+     * buffered at the current position, drop the audio track and keep the
+     * video playing. */
+    setInterval(() => {
+      if (stopped || !aq || video.paused) return;
+      if (performance.now() - lastAdvance < 4000) return;
+      let covered = false;
+      try {
+        if (asb && asb.buffered.length) {
+          const ct = video.currentTime;
+          for (let i = 0; i < asb.buffered.length; i++) {
+            if (ct >= asb.buffered.start(i) - 0.2 && ct < asb.buffered.end(i) - 0.05) {
+              covered = true;
+              break;
+            }
+          }
+        }
+      } catch (e) {}
+      if (!covered) {
+        dropAudio();
+        setStatus('Audio lost - playing video only', 'warn');
+      }
+      lastAdvance = performance.now();
+    }, 1000);
   }
 
   $('playBtn').onclick = async () => {

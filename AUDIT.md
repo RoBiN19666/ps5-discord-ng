@@ -1,10 +1,57 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
 Дата: 27.12.2026  
-База: `90978b2` + незакоммиченные изменения; версия `26.12.27b`.  
+База: `90978b2` + незакоммиченные изменения; версия `26.12.27f`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 27e → 27f: нативный просмотр без direct memory
+
+Лог `discord-ng (11).log` (билд 27e) подтвердил, что исправление IP discovery
+работает: первый UDP-сокет истёк по таймауту, новый сокет получил ответ, watch
+дошёл до RTP, `SESSION_DESCRIPTION` и DAVE. Браузер начал присылать кадры в PiP.
+При этом:
+
+- `direct memory pool=0 KiB`; 1080p VideoDec2 требует GPU-workspace 112340 KiB,
+  `sceKernelAllocateDirectMemory` возвращает `0x80020023` — аппаратный декодер
+  в payload-процессе по-прежнему невозможен;
+- браузерный MSE через несколько секунд вставал (кадры в PiP при этом шли);
+- PiP оставался чёрным, хотя `/api/pip` получал JPEG (подозрение на `data:`
+  URL в RNPS Image).
+
+В 27f сделано:
+
+- добавлен Edge264 (`third_party/edge264`, BSD-3-Clause) — программный H.264
+  декодер на CPU. При direct memory < 128 MiB native watch выбирает его и не
+  вызывает AGC/VideoDec2; сигнализация RTP/DAVE, Opus и `libSceAudioOut`
+  остались прежними;
+- в `stream_native.cpp` каждый NAL копируется в отдельный буфер, который
+  освобождается через unref callback Edge264 — worker-потоки не читают
+  освобождённую память;
+- PiP overlay загружает JPEG по HTTP `/api/pip.jpg?seq=...` вместо
+  `data:image/jpeg;base64,...`;
+- в браузере убран принудительный seek на live-edge из `updateend` и добавлен
+  watchdog: если видео не двигается 4 секунды и в audio SourceBuffer нет данных
+  в текущей позиции, аудиодорожка удаляется, видео продолжает играть;
+- версия — `26.12.27f`.
+
+Проверено на хосте:
+
+- сборка payload: `OK -> out/ps5-discord-ng.elf (7243448 bytes)`, лог
+  `out/build-27f.log`;
+- Edge264 на 1080p60 High (B-frames, 600 кадров): ~2,2–2,3 с на 2–4 потоках
+  (260–270 fps); это не замер PS5;
+- per-NAL путь с копированием и unref callback: декодирование без ошибок
+  (в тесте до финального flush получено 583 кадра);
+- `stream_yuv420_jpeg`: обычная planar и row-interleaved раскладка Edge264
+  дают валидный JPEG (SOI/EOI, 17 252 байта).
+
+На PS5 ещё не проверено: реальная скорость Edge264, загрузка CPU и отсутствие
+падений при длительном watch. В логе должны быть строки
+`[native] software H.264 decoder (edge264) selected` и
+`[native] software H.264 decoder ready (edge264, 2 threads)`; ошибки —
+`[native] edge264 ...`.
 
 ## После логов с 27a
 
@@ -246,7 +293,7 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
 3. **Нет fallback при неготовом daemon bridge.** Если Game Base voice принадлежит демону, а cave ещё не установлен, watch ждёт до 15 с и завершается с «Voice bridge warming up». Прямой fallback через gateway payload не реализован.
 4. **Gating готовности gateway не сбрасывается при обрыве/4004.** Для нативного клиента может быть передан старый токен до переустановки cave; флаг `gw_ready` не привязан к поколению токена.
 5. **A/V-тайминги упрощены:** RTP timestamp используется как DTS (нет B-frame compensation), длительность первого видеофрагмента по умолчанию 3000 тиков (при 60 fps это 33 мс), длительность Opus жёстко 960 сэмплов. Для типичных Discord-потоков без B-frame это работает, но не является универсальным.
-6. **Нативный декодер:** лог 27d подтвердил: `direct memory pool=0 KiB`, а для 1080p H.264 VideoDec2 нужен GPU-workspace 112340 KiB; аллокация возвращает `0x80020023`. Даже после уменьшения очередей нативный PiP в payload-процессе недоступен. Для него потребуется другой источник direct memory или отдельное native-приложение; рабочим путём остаётся браузер + `Show on PS5` (JPEG-релей).
+6. **Нативный декодер:** VideoDec2 в payload-процессе по-прежнему недоступен (`direct memory pool=0`, GPU-workspace 112340 KiB, ошибка `0x80020023`). В 27f для этого случая добавлен программный Edge264; аппаратный путь остался для процессов с direct memory ≥128 MiB. Производительность Edge264 на PS5 и возможные ошибки декодирования ещё требуют реального лога.
 7. **MP4-писатель:** ошибки `realloc` не имеют «липкого» флага ошибки; при OOM возможен частично записанный init. Нет обновления init при смене SPS/разрешения на лету.
 8. **Множественные стримы одновременно не поддерживаются** (Discord допускает несколько watch): API/очереди/UI рассчитаны на один активный watch.
 9. **Кодек:** просмотрщик предлагает только H.264; AV1/H.265 не поддерживаются. Для большинства Go Live-источников SFU переключит отправителя на H.264, но это не универсально.
@@ -257,20 +304,24 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
 ## Что проверить на консоли
 
 1. **Полностью перезагрузить PS5** (не только «Reload PS5 UI»): cave имеет новый layout `DSCNGDD2`. Если в логе есть `previous payload layout — full reboot required`, значит старый cave ещё жив и нужна перезагрузка.
-2. Запустить именно новый ELF версии **26.12.27e**, дождаться `READY`/`Go Live gateway READY`, войти в голосовой канал Game Base.
-   В начале лога должны быть строки `[native] initializing AGC before VideoDec2`,
-   `[native] AGC init=0x0 defaults=<ptr>`, `[native] videodec compute memory query=0x0`
-   и `[native] video decode ready`.
-   Если вместо них `[native] ... native watch disabled`, аппаратный декодер
-   на этой консоли недоступен без зависания — просмотр через браузер продолжит
-   работать.
-3. Сначала открыть `http://<ps5-ip>:8099/` и раздел **Watch streams**; начать
-   просмотр. Страница сама выберет вариант со звуком или video-only. Если после нажатия
-   **Tap to play** видео не пошло, нажать **Watch without sound** — это
-   перезапустит тот же просмотр без audio SourceBuffer. После появления
-   картинки в браузере можно нажать **Show on PS5**, чтобы отдать кадры в PiP
-   даже без нативного декодера. Если появилась ошибка **Cannot watch**, нажать
-   **Try again**; при `UDP IP discovery failed` повторить после небольшой паузы.
+2. Запустить именно новый ELF версии **26.12.27f**, дождаться `READY`/`Go Live gateway READY`, войти в голосовой канал Game Base.
+   На консоли с direct memory 0 в начале лога должны быть строки
+   `[native] direct memory pool=0 KiB` и
+   `[native] software H.264 decoder (edge264) selected; module207=...`.
+   Строк `initializing AGC before VideoDec2`/`videodec compute memory query`
+   быть не должно. При старте watch ожидается
+   `[native] software H.264 decoder ready (edge264, 2 threads)`.
+   Если в логе `[native] ... native watch disabled`, нативный путь отключён
+   (например, файлом `disable_native_watch`) и остаётся только браузер.
+3. Сначала проверить нативный путь: Game Base → Discord → **Go Live & Streams**
+   → **Watch: Name**, подождать несколько секунд. Браузер для этого не нужен.
+   Если картинки нет, в логах искать строки `software H.264 decoder`,
+   `[native] edge264 ...` и `[watch] video ...`; дополнительно можно открыть
+   `http://<ps5-ip>:8099/` → **Watch streams** для полноэкранной диагностики.
+   В браузере страница сама выберет вариант со звуком или video-only; при
+   проблеме нажать **Watch without sound**. Если появилась ошибка
+   **Cannot watch**, нажать **Try again**; при `UDP IP discovery failed`
+   повторить после небольшой паузы.
 4. В `discord-ng.log` искать строки:
    - `[watch] voice READY ...`
    - `[watch] SESSION_DESCRIPTION mode=... dave_v=...`
@@ -278,22 +329,26 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
    - `[gw] STREAM_CREATE ...`
    - `[watch] OP12 video_ssrc=...`
    - `[dave] ...`
-   - `[native] H.264 hardware decoder ready`
+   - `[native] software H.264 decoder ready (edge264, 2 threads)` (27f на
+     консоли с direct memory 0; на аппаратном пути — логи AGC/VideoDec2)
    При ошибке — последнюю строку `[watch] ...` и `[gw] STREAM_DELETE ...` из лога.
 5. Если чёрное видео осталось, в первую очередь смотреть, есть ли `OP12 video_ssrc` и `DAVE group`, и какие `SESSION_DESCRIPTION`/`STREAM_DELETE` пришли от Discord.
 6. Если новый билд снова уронит панель, в конце лога искать `FATAL SIGNAL: SIGSEGV/SIGABRT/...`. Если такой строки нет, пришлите последние 30 строк лога и время, когда перестала отвечать панель.
 7. Если хочется гарантированно исключить нативный декодер: создать пустой файл
    `/data/discord-ng/disable_native_watch` и перезапустить payload. Тогда
-   использоваться будет только браузерный просмотр (и JPEG-релей PiP).
-8. Если AGC/VideoDec2 всё же подвесит payload, после перезагрузки просто
-   запустите 27e ещё раз: защитный файл `native_watch.pending` заставит его
-   самому создать `disable_native_watch` и работать через браузер без нативного
-   декодера. Чтобы снова попробовать нативный путь, удалите
-   `/data/discord-ng/disable_native_watch`.
-9. Для нативного декодера в логе теперь есть строки `[native] direct memory
+   использоваться будет только браузерный просмотр (и JPEG-релей PiP), включая
+   программный Edge264.
+8. Защита `native_watch.pending`/`disable_native_watch` относится к
+   аппаратному AGC/VideoDec2. На консоли с direct memory 0 в 27f этот путь
+   вообще не вызывается, поэтому программный декодер не должен блокироваться
+   старым guard-файлом: stale `native_watch.pending` при выборе Edge264
+   удаляется. Явный `disable_native_watch` по-прежнему отключает и софт, и
+   железо.
+9. На аппаратном пути в логе остаются строки `[native] direct memory
    pool=...`, `[native] decoder memory: cpu=... gpu=... shared=... frame=...`
    и `[native] allocating decoder gpu/shared/frame buffers/input slots`.
-   В логе 27d уже видно: `pool=0 KiB`, `gpu=112340 KiB`, ошибка `0x80020023`.
+   На программном пути искать `[native] software H.264 decoder ready` и
+   `[native] edge264 ...`; строк memory/gpu там не будет.
 10. При `UDP IP discovery failed` в логе искать строки `[rtp] UDP ready ...
     local=...`, `[rtp] IP discovery ignored UDP packet ...` и
     `[rtp] IP discovery socket error ...`. Если одновременно Discord-демон

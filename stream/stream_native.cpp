@@ -5,6 +5,8 @@
 #include "stream_log.h"
 #include "stream_pip.h"
 
+#include "edge264.h"
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <opus/opus.h>
@@ -459,6 +461,8 @@ std::atomic<bool> g_wait_key{true};
 std::atomic<int> g_need_key{0};
 std::atomic<int> g_video_unavailable{0};
 bool g_active = false;
+Edge264Decoder *g_swdec = nullptr;
+bool g_sw_video = false;
 std::vector<uint8_t> g_sps, g_pps;
 
 uint64_t now_ms() {
@@ -497,6 +501,124 @@ void present_picture(const VdecOutput &out, int disp_w, int disp_h) {
     }
 }
 
+/* ---- software H.264 fallback ------------------------------------------------
+ * Payload processes have no direct-memory budget on the consoles this project
+ * targets, so VideoDec2's ~110 MiB GPU workspace cannot be allocated.  Edge264
+ * decodes the same Annex-B access units on the CPU and uses ordinary flexible
+ * memory, which the payload does have.  The PiP path still only needs 5 fps. */
+
+void sw_nal_free(int ret, void *arg) {
+    (void)ret;
+    free(arg);
+}
+
+void sw_drain_frames(void) {
+    if (!g_swdec) return;
+    Edge264Frame fr;
+    while (edge264_get_frame(g_swdec, &fr, 0) == 0) {
+        if (fr.bit_depth_Y != 8) {
+            static int once;
+            if (!once++) {
+                slog("[native] edge264 output depth %d is not supported by PiP\n",
+                     (int)fr.bit_depth_Y);
+            }
+            continue;
+        }
+        if (!stream_http_pip_enabled()) continue;
+        static uint64_t last_jpeg = 0;
+        uint64_t t = now_ms();
+        if (last_jpeg && t - last_jpeg < 180) continue;
+        if (!fr.samples[0] || !fr.samples[1] || !fr.samples[2] ||
+            fr.width_Y <= 0 || fr.height_Y <= 0 ||
+            fr.stride_Y <= 0 || fr.stride_C <= 0) continue;
+        uint8_t *jpg = nullptr;
+        size_t jpeg_len = 0;
+        if (stream_yuv420_jpeg(fr.samples[0], fr.stride_Y,
+                               fr.samples[1], fr.stride_C,
+                               fr.samples[2], fr.stride_C,
+                               fr.width_Y, fr.height_Y, 640, 360, 60,
+                               &jpg, &jpeg_len) == 0) {
+            last_jpeg = t;
+            stream_pip_upload_native(jpg, jpeg_len);
+            free(jpg);
+        }
+    }
+}
+
+void sw_decode_nal(const uint8_t *nal, size_t len, int type) {
+    if (!g_swdec || !nal || !len) return;
+    uint8_t *nb = (uint8_t *)malloc(len + 4);
+    if (!nb) {
+        slog("[native] edge264 NAL allocation failed (%zu bytes)\n", len);
+        need_keyframe();
+        return;
+    }
+    memcpy(nb, nal, len);
+    static const uint8_t sc[4] = {0, 0, 0, 1};
+    memcpy(nb + len, sc, 4);
+
+    int res = 0;
+    int tries = 0;
+    for (;;) {
+        res = edge264_decode_NAL(g_swdec, nb, nb + len + 4, 0,
+                                 sw_nal_free, nb, NULL);
+        if (res != ENOBUFS) break;
+        sw_drain_frames();
+        if (++tries > 64) {
+            slog("[native] edge264 stalled on NAL type %d (%zu bytes)\n",
+                 type, len);
+            free(nb);
+            need_keyframe();
+            return;
+        }
+    }
+    if (res != 0) {
+        /* ret=0/ENOTSUP/EBADMSG with a slice NAL hands the buffer to a worker
+         * thread; the callback frees it when parsing completes.  Other return
+         * paths never call the callback. */
+        if (res != ENOTSUP && res != EBADMSG) free(nb);
+        static int errs;
+        if (errs++ < 10) {
+            slog("[native] edge264 NAL type %d (%zu bytes) -> %d\n",
+                 type, len, res);
+        }
+        if (!(res == ENOTSUP && type != 1 && type != 5 && type != 20))
+            need_keyframe();
+    }
+    sw_drain_frames();
+}
+
+void sw_decode_access_unit(const Au &item) {
+    if (!g_swdec) return;
+    /* IDR access units already reset the H.264 reference state.  Do not call
+     * edge264_flush() here: slice parsing is asynchronous, and flush is only
+     * safe once no worker task still references the input NAL. */
+    const uint8_t *p = item.data.data();
+    const uint8_t *end = p + item.data.size();
+    const uint8_t *sc = edge264_find_start_code(p, end, 0);
+    while (sc < end) {
+        const uint8_t *nal = sc + 3 + (sc[2] == 0);
+        if (nal >= end) break;
+        const uint8_t *next = edge264_find_start_code(nal, end, 0);
+        if (next <= nal) break;
+        sw_decode_nal(nal, (size_t)(next - nal), nal[0] & 0x1f);
+        if (g_video_stop.load() || g_wait_key.load()) break;
+        sc = next;
+    }
+    sw_drain_frames();
+}
+
+bool open_sw_decoder(void) {
+    if (g_swdec) return true;
+    g_swdec = edge264_alloc(2, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+    if (!g_swdec) {
+        slog("[native] edge264 allocation failed\n");
+        return false;
+    }
+    slog("[native] software H.264 decoder ready (edge264, 2 threads)\n");
+    return true;
+}
+
 void *video_thread(void *) {
     int errors_in_row = 0;
     uint64_t last_jpeg = 0;
@@ -513,6 +635,21 @@ void *video_thread(void *) {
         g_aus.pop_front();
         pthread_mutex_unlock(&g_video_mtx);
 
+        if (g_sw_video) {
+            if (!g_swdec) {
+                if (!open_sw_decoder()) {
+                    g_video_unavailable.store(1);
+                    if (!no_decoder_logged++) slog("[native] software H.264 decoder is unavailable\n");
+                    need_keyframe();
+                    sceKernelUsleep(100000);
+                    continue;
+                }
+                g_video_unavailable.store(0);
+            }
+            sw_decode_access_unit(item);
+            continue;
+        }
+
         if (!g_dec.dec) {
             if (g_video_unavailable.load()) {
                 /* Decoder setup already failed in this session.  Drop the AU
@@ -523,6 +660,17 @@ void *video_thread(void *) {
             int max_w = item.w > 1920 ? 3840 : 1920;
             int max_h = item.h > 1088 ? 2176 : 1088;
             if (!open_decoder(max_w, max_h)) {
+                if (open_sw_decoder()) {
+                    g_sw_video = true;
+                    g_video_unavailable.store(0);
+                    give_back();
+                    errors_in_row = 0;
+                    no_decoder_logged = 0;
+                    slog("[native] hardware decoder unavailable; using software H.264\n");
+                    if (item.idr) sw_decode_access_unit(item);
+                    else need_keyframe();
+                    continue;
+                }
                 g_video_unavailable.store(1);
                 if (!no_decoder_logged++) slog("[native] H.264 decoder is unavailable\n");
                 need_keyframe();
@@ -563,7 +711,14 @@ void *video_thread(void *) {
             if (errors_in_row >= 5) {
                 slog("[native] reopening H.264 decoder after errors\n");
                 if (!open_decoder(item.w > 1920 ? 3840 : 1920, item.h > 1088 ? 2176 : 1088)) {
-                    g_video_unavailable.store(1);
+                    if (open_sw_decoder()) {
+                        g_sw_video = true;
+                        g_video_unavailable.store(0);
+                        give_back();
+                        slog("[native] hardware decoder unavailable; using software H.264\n");
+                    } else {
+                        g_video_unavailable.store(1);
+                    }
                     need_keyframe();
                 }
                 errors_in_row = 0;
@@ -710,6 +865,25 @@ void stream_native_init(void) {
         slog("[native] native watch decoder disabled by /data/discord-ng/disable_native_watch\n");
         return;
     }
+    size_t direct_size = sceKernelGetDirectMemorySize();
+    slog("[native] direct memory pool=%llu KiB\n",
+         (unsigned long long)(direct_size >> 10));
+    /* VideoDec2 needs ~110 MiB of GPU direct memory for a 1080p session.
+     * Payload processes have 0 here; use the CPU decoder in that case and
+     * leave AGC/VideoDec2 completely untouched. */
+    if (direct_size < (128u << 20)) {
+        if (marker_exists(kNativeGuardPath)) {
+            unlink(kNativeGuardPath);
+            slog("[native] clearing stale VideoDec2 guard; software decoder selected\n");
+        }
+        g_sw_video = true;
+        g_video_ok = true;
+        int mrc = sceSysmoduleLoadModule(207);
+        int arc = sceAudioOutInit();
+        slog("[native] software H.264 decoder (edge264) selected; "
+             "module207=%#x sceAudioOutInit=%#x\n", mrc, arc);
+        return;
+    }
     if (marker_exists(kNativeGuardPath)) {
         /* The previous attempt died or hung inside AGC/VideoDec2 setup.
          * Persist the disable flag so subsequent launches stay usable. */
@@ -719,8 +893,6 @@ void stream_native_init(void) {
              "decoder disabled for future launches\n");
         return;
     }
-    slog("[native] direct memory pool=%llu KiB\n",
-         (unsigned long long)(sceKernelGetDirectMemorySize() >> 10));
     int rc = sceSysmoduleLoadModule(207);
     slog("[native] sceSysmoduleLoadModule(207) = %#x\n", rc);
     void *lib = dlopen("libSceVideodec2.sprx", RTLD_LAZY);
@@ -835,6 +1007,9 @@ void stream_native_end(void) {
     if (g_video_thread_on) {
         pthread_join(g_video_thread, nullptr);
         g_video_thread_on = false;
+    }
+    if (g_swdec) {
+        edge264_free(&g_swdec);
     }
     audio_close();
     give_back();

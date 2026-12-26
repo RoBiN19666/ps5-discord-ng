@@ -115,6 +115,27 @@ int stream_pip_is_fresh(void) {
     return fresh;
 }
 
+int stream_pip_copy_jpeg(uint8_t **out, size_t *out_len) {
+    if (!out || !out_len) return -1;
+    *out = NULL;
+    *out_len = 0;
+    pthread_mutex_lock(&g_mtx);
+    if (g_len == 0 || now_ms() - g_ts >= PIP_FRESH_MS) {
+        pthread_mutex_unlock(&g_mtx);
+        return -1;
+    }
+    uint8_t *copy = (uint8_t *)malloc(g_len);
+    if (!copy) {
+        pthread_mutex_unlock(&g_mtx);
+        return -1;
+    }
+    memcpy(copy, g_jpeg, g_len);
+    *out = copy;
+    *out_len = g_len;
+    pthread_mutex_unlock(&g_mtx);
+    return 0;
+}
+
 int stream_pip_get_json_alloc(char **out) {
     if (!out) return -1;
     *out = NULL;

@@ -4,6 +4,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 OUT="$ROOT/out"
 STREAM="$ROOT/stream"
+EDGE="$ROOT/third_party/edge264"
 PREFIX="${DAVE_PREFIX:-$HOME/dave-ps5-test/prefix}"
 BUILD="$(mktemp -d "${TMPDIR:-/tmp}/ps5-discord-ng-build.XXXXXX")"
 trap 'rm -rf "$BUILD"' EXIT
@@ -20,8 +21,8 @@ bash "$ROOT/caves/build_caves.sh"
 bash "$ROOT/web/embed.sh"
 
 GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)"
-CFLAGS="-Wall -Wextra -O2 -DDNG_GIT_SHA=\"$GIT_SHA\" -I$HERE -I$STREAM -I$PREFIX/include"
-CXXFLAGS="-Wall -Wextra -O2 -std=c++17 -DDNG_GIT_SHA=\"$GIT_SHA\" -I$HERE -I$STREAM -I$PREFIX/include"
+CFLAGS="-Wall -Wextra -O2 -DDNG_GIT_SHA=\"$GIT_SHA\" -I$HERE -I$STREAM -I$EDGE -I$PREFIX/include"
+CXXFLAGS="-Wall -Wextra -O2 -std=c++17 -DDNG_GIT_SHA=\"$GIT_SHA\" -I$HERE -I$STREAM -I$EDGE -I$PREFIX/include"
 
 OBJS=()
 
@@ -34,6 +35,13 @@ for f in stream_log stream_avcap stream_ws stream_dave stream_rtp stream_http st
     "$CC" $CFLAGS -c "$STREAM/$f.c" -o "$BUILD/$f.o"
     OBJS+=("$BUILD/$f.o")
 done
+
+# Software H.264 fallback.  VideoDec2 cannot run in a payload process (direct
+# memory budget is 0), but the CPU decoder only needs ordinary flexible memory.
+"$CC" -O3 -std=gnu11 -flax-vector-conversions -march=znver2 -fPIC \
+    -DENODATA=87 -Wno-override-init -w \
+    -c "$EDGE/edge264.c" -o "$BUILD/edge264.o"
+OBJS+=("$BUILD/edge264.o")
 
 "$CXX" $CXXFLAGS -c "$STREAM/stream_gw.cpp" -o "$BUILD/stream_gw.o"
 OBJS+=("$BUILD/stream_gw.o")

@@ -4,7 +4,7 @@
 
 # ps5-discord-ng
 
-**Discord Game Base voice chat, native Go Live streaming (720p–1080p60, plus experimental 1440p30/60 & 4K30/60), experimental native playback of other people's streams on PS5 (hardware H.264 + Opus PiP), web-initiated guild/DM/group voice calls, plus a browser viewer.**
+**Discord Game Base voice chat, native Go Live streaming (720p–1080p60, plus experimental 1440p30/60 & 4K30/60), experimental native playback of other people's streams on PS5 (hardware H.264 when direct memory allows, otherwise bundled software H.264 + Opus PiP), web-initiated guild/DM/group voice calls, plus a browser viewer.**
 
 No PSN account, no PC, no capture card, no region checks, and no 13.60 age-assurance gate.
 Everything runs in memory from a single ELF payload — a reboot returns your console to stock.
@@ -135,17 +135,17 @@ Watch friends' Discord Go Live streams either **natively on the PS5** or **in a 
 **Fully on the PS5 (experimental)**
 
 - **Start watching:** Open the native Discord **Voice Chat** panel (Game Base) and open the **Go Live** button (its tooltip is now **Go Live & Streams**). The top of that menu lists friends live in your current voice channel as **Watch: Name**, with **Stop watching** when a watch is active. No phone or PC is needed to start the watch.
-- **Video:** the PS5 hardware-decodes H.264 with `libSceVideodec2` and feeds the picture to the ShellUI PiP overlay over the game or Home screen. The PiP updates at about 5 fps; the H.264 stream itself is decoded at full rate. Full-screen viewing remains the browser viewer below.
+- **Video:** the PS5 decodes H.264 natively and feeds the picture to the ShellUI PiP overlay over the game or Home screen. It uses `libSceVideodec2` when the process has enough direct memory; otherwise it uses the bundled Edge264 CPU decoder (needed for payload processes, whose direct-memory budget is 0). The PiP updates at about 5 fps; the H.264 stream itself is decoded at full rate. Full-screen viewing remains the browser viewer below.
 - **Audio:** for a watch started from the PS5 menu, Opus is decoded with `libopus` and played through PS5 audio output (`libSceAudioOut`), so the sound comes from the console/TV. A watch started from the browser still decodes the PiP natively but leaves audio in the browser, avoiding double audio.
 - **Controls:** the **Voice Overlay** menu has **Stream PiP: On/Off**, **Stream PiP Corner**, **Stream PiP Size**, **Stream Volume** and **Mute Stream**. The same settings are in the web panel under **Voice overlay**. Volume/mute controls the native PS5 audio and the browser player.
 - **Stop:** **Go Live → Stop watching**, or `POST /api/watch/stop`.
-- **Limits:** the system PiP overlay is a low-frame-rate image path (about 5 fps). Native H.264 setup needs direct memory; a 1080p VideoDec2 decoder needs roughly 110 MiB for its GPU workspace alone, and a payload process's loader budget may not provide it. Native setup is logged as `[native]` lines in `discord-ng.log` (including `direct memory pool` and decoder memory sizes); if `libSceVideodec2` or the PS5 audio port is unavailable, use the browser viewer and its **Show on PS5** relay.
+- **Limits:** the system PiP overlay is a low-frame-rate image path (about 5 fps). A 1080p VideoDec2 decoder needs roughly 110 MiB for its GPU workspace alone; when the payload process has less direct memory (it reports 0 in a payload), 26.12.27f selects Edge264 automatically and leaves AGC/VideoDec2 untouched. Edge264 uses CPU time; this has been benchmarked on a host but still needs a real-console performance check. Native setup is logged as `[native]` lines in `discord-ng.log` (including `direct memory pool`, `software H.264 decoder selected` and Edge264 errors). If native decode is unavailable, use the browser viewer and its **Show on PS5** relay.
 
 **In a phone/PC browser**
 
 - **Where to watch:** Open `http://<ps5-ip>:8099/` and look at **Watch streams**. Friends live in your current voice channel appear there with a **Watch** button. The viewer opens at `/watch?key=<stream key>`.
 - **Browser support:** Use a browser with Media Source Extensions, H.264 decoding and Opus in MP4 (Chrome or Edge recommended). If Opus-in-MP4 is unavailable, the viewer plays video only.
-- **If playback stalls after Tap to play:** press **Watch without sound**. The server reports whether the stream actually carries audio; when it does not, the viewer goes video-only automatically. **Watch without sound** reloads the viewer without an audio SourceBuffer, which avoids browsers waiting forever on an empty audio track.
+- **If playback stalls after Tap to play:** the viewer no longer seeks the live edge on every updateend, and it drops a stalled audio track automatically after 4 seconds when audio is not buffered at the current position. The server reports whether the stream actually carries audio; when it does not, the viewer goes video-only automatically. **Watch without sound** reloads the viewer without an audio SourceBuffer, which avoids browsers waiting forever on an empty audio track.
 - **Full-screen playback:** The full-screen player runs in the browser; the PS5's own UI only has the PiP overlay. If the native decoder is available, the browser-started watch automatically gets the native PS5 PiP too.
 - **Browser PiP:** Press **PiP** in the viewer to put the player in the browser's floating picture-in-picture window. The OS lets you drag it to any corner.
 - **Fallback relay:** if the native decoder is not available, the viewer's **Show on PS5** button sends small JPEG frames from the browser to the PS5 PiP. The button is disabled automatically while the native PS5 PiP is active. The browser tab must stay open for the relay.
@@ -268,7 +268,7 @@ src/            payload entry, process hooks, encrypted vault, QR Remote Auth, H
 caves/          position-independent x86_64 code caves (SceShellUI, ScePartyDaemon, SceDiscordDaemon, libhermes)
 stream/         native Go Live engine (Avcap2 H.264/Opus, BoringSSL WS, DAVE E2EE, RTP/RTCP, HTTP API on :8099),
                 browser viewer (decode-only RTC, DAVE decrypt, fragmented MP4) and native PS5 playback
-                (libSceVideodec2 H.264, libopus audio, ShellUI PiP + PS5 audio output)
+                (libSceVideodec2 H.264 where direct memory allows, Edge264 software fallback, libopus audio, ShellUI PiP + PS5 audio output)
 native_ui/      Hermes HBC v89 delta builder for the Voice Chat panel Go Live button
 icon-worker/    Cloudflare Worker serving Rich Presence game icons (Discord fetches it; the console never contacts Sony)
 scripts/        deployment & status helpers (ctl.py)
@@ -283,6 +283,7 @@ assets/         README banner and on-console screenshots
 
 - **PS5 homebrew community** — [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sdk) and the toolchain this project builds with.
 - **Discord** — open-source [libdave](https://github.com/discord/libdave) (DAVE E2EE protocol) and [mlspp](https://github.com/cisco/mlspp).
+- **Edge264** by Thibault Raffaillac — the bundled software H.264 decoder used when a payload process has no direct memory, under the BSD-3-Clause license (see `third_party/edge264/LICENSE_BSD.txt`).
 - **Ko-fi supporters** — thank you for [supporting development](https://ko-fi.com/geodox). You keep this project going.
 - **Testers** — everyone who tried beta builds on their own console and sent logs in [issues](https://github.com/geodox/ps5-discord-ng/issues) or on [Discord](https://discord.gg/VEAsPEMkYg). Every fix here started with one of your reports.
 
@@ -291,3 +292,5 @@ This is an independent, unofficial community homebrew project. It is not affilia
 ## License
 
 Released under the MIT license — see [LICENSE](LICENSE).
+Bundled third-party components keep their own licenses; Edge264 is BSD-3-Clause
+(`third_party/edge264/LICENSE_BSD.txt`).

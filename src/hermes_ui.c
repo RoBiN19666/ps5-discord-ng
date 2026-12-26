@@ -380,7 +380,7 @@ static const char PRELUDE_OV[] =
 "            if(!alive||!j||!j.jpeg)return;"
 "            if(j.seq===lastSeq)return;"
 "            lastSeq=j.seq;"
-"            setPipFrame({seq:j.seq,uri:'data:image/jpeg;base64,'+j.jpeg});"
+"            setPipFrame({seq:j.seq,uri:PIP_API+'.jpg?seq='+j.seq});"
 "          }).catch(function(){});"
 "        }"
 "        pollPip();var pt=setInterval(pollPip,200);"

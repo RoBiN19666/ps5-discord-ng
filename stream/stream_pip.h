@@ -34,6 +34,9 @@ int stream_pip_is_fresh(void);
  * Allocates a NUL-terminated buffer into *out (caller frees). */
 int stream_pip_get_json_alloc(char **out);
 
+/* Copy the current JPEG frame (caller frees) for an HTTP image response. */
+int stream_pip_copy_jpeg(uint8_t **out, size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

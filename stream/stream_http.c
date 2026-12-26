@@ -415,6 +415,15 @@ static void handle_client(int cfd) {
         if (plen >= 0 && pbuf) send_http(cfd, 200, "application/json", pbuf, (size_t)plen);
         else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
         free(pbuf);
+    } else if (strcmp(path, "/api/pip.jpg") == 0) {
+        uint8_t *jpg = NULL;
+        size_t jlen = 0;
+        if (stream_pip_copy_jpeg(&jpg, &jlen) == 0 && jpg && jlen) {
+            send_http(cfd, 200, "image/jpeg", (const char *)jpg, jlen);
+            free(jpg);
+        } else {
+            send_http(cfd, 503, "text/plain", "no frame", 8);
+        }
     } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/pip/clear", 14) == 0 &&
                (path[14] == '\0' || path[14] == '?')) {
         stream_pip_clear();
