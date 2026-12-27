@@ -335,12 +335,14 @@ struct VideoRx {
     uint32_t last_dur;
     int video_ssrc_known;
     int frame_ready;
+    uint32_t stat_pkts, stat_frames, stat_seq_gap, stat_reorder, stat_ts_gap, stat_idr_frames;
 
     VideoRx() : have_seq(0), next_seq(0), broken(1), need_keyframe(1),
                 last_pkt_ms(0), last_pli_ms(0), fu_active(0), frame_has_idr(0),
                 frame_ts(0), frame_has_ts(0), have_base(0), base_ts(0),
                 have_last_ts(0), last_ts(0), last_dur(3000),
-                video_ssrc_known(0), frame_ready(0) {
+                video_ssrc_known(0), frame_ready(0), stat_pkts(0), stat_frames(0),
+                stat_seq_gap(0), stat_reorder(0), stat_ts_gap(0), stat_idr_frames(0) {
         frame.reserve(4u * 1024u * 1024u);
         nalu.reserve(256u * 1024u);
         sps.reserve(256);
@@ -376,12 +378,14 @@ struct VideoRx {
         out_ts = 0;
         out_idr = 0;
         if (!p || len == 0) return 0;
+        stat_pkts++;
         if (frame_ready) reset_frame();
 
         if (have_seq) {
             int16_t delta = (int16_t)(seq - next_seq);
-            if (delta < 0) return 0; /* duplicate or reordered past our window */
+            if (delta < 0) { stat_reorder++; return 0; } /* duplicate or reordered past our window */
             if (delta > 0) {
+                stat_seq_gap++;
                 broken = 1;
                 need_keyframe = 1;
                 reset_frame();
@@ -395,6 +399,7 @@ struct VideoRx {
 
         if (frame_has_ts && ts != frame_ts) {
             /* A previous access unit never got its marker packet. */
+            stat_ts_gap++;
             broken = 1;
             need_keyframe = 1;
             reset_frame();
@@ -445,6 +450,8 @@ struct VideoRx {
             out_ts = frame_ts;
             out_idr = frame_has_idr;
             frame_ready = 1;
+            stat_frames++;
+            if (frame_has_idr) stat_idr_frames++;
             return 1;
         }
         return 0;
@@ -488,7 +495,9 @@ static void watch_thread_main(void) {
     int have_audio_base = 0;
     uint32_t audio_base_ts = 0;
     uint32_t rx_audio = 0, rx_video = 0, dave_audio_fail = 0, dave_video_fail = 0;
+    uint32_t rx_rtx = 0, v_broken_drop = 0;
     uint32_t rtp_recv_err = 0;
+    uint64_t last_rtp_stats = 0;
     uint64_t last_session_check = 0;
     uint64_t last_watch_check = 0;
     std::string endpoint, host, authority, path = "/";
@@ -687,7 +696,7 @@ static void watch_thread_main(void) {
             }
 
             if (!video_ssrc && pt != 103) continue; /* only H.264 video until OP 12 names it */
-            if (rtx_ssrc && ssrc == rtx_ssrc) continue;
+            if (rtx_ssrc && ssrc == rtx_ssrc) { rx_rtx++; continue; }
             if (video_ssrc && ssrc != video_ssrc) continue;
             if (!video_ssrc) {
                 video_ssrc = ssrc;
@@ -704,6 +713,7 @@ static void watch_thread_main(void) {
             if (!frm || frm_len == 0) continue;
 
             if (v->broken && !frm_idr) {
+                v_broken_drop++;
                 v->need_keyframe = 1;
                 continue;
             }
@@ -829,6 +839,16 @@ static void watch_thread_main(void) {
             p8[0] = (uint8_t)(video_ssrc >> 24); p8[1] = (uint8_t)(video_ssrc >> 16);
             p8[2] = (uint8_t)(video_ssrc >> 8);  p8[3] = (uint8_t)video_ssrc;
             stream_rtp_send_rtcp_plain(rtp, pli, sizeof(pli));
+        }
+
+        if (video_ssrc && last_rtp_stats == 0) last_rtp_stats = t;
+        if (video_ssrc && t - last_rtp_stats >= 5000) {
+            last_rtp_stats = t;
+            slog("[watch] rtp stats: vpkts=%u vframes=%u vgap=%u vreorder=%u vtsgap=%u "
+                 "vidr=%u vdrop=%u vdave_fail=%u vrtx=%u apkts=%u rtp_err=%u broken=%d key=%d\n",
+                 v->stat_pkts, v->stat_frames, v->stat_seq_gap, v->stat_reorder,
+                 v->stat_ts_gap, v->stat_idr_frames, v_broken_drop, dave_video_fail,
+                 rx_rtx, rx_audio, rtp_recv_err, v->broken, v->need_keyframe);
         }
 
         /* Watchdog for an abandoned browser page. */
