@@ -29,6 +29,11 @@ extern int sceUserServiceInitialize(const void *params);
 extern int sceUserServiceGetInitialUser(int32_t *user_id);
 extern int sceShellCoreUtilGetUIStatus(unsigned long long *status);
 extern int sceShellCoreUtilIsImposeScreenOverlaid(void);
+typedef struct {
+    int32_t event_type;
+    uint8_t data[8192];
+} system_service_event_t;
+extern int sceSystemServiceReceiveEvent(system_service_event_t *event);
 
 #define PS_BUTTON_BIT 0x00010000u
 
@@ -61,6 +66,31 @@ static void probe_ui_status(void) {
     }
 }
 
+static void probe_system_event(void) {
+    static int logged_type = -1;
+    system_service_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    int rc = sceSystemServiceReceiveEvent(&ev);
+    if (rc != 0) {
+        if (logged_type == -1) {
+            logged_type = -2;
+            slog("[psbtn] receive rc=%d\n", rc);
+        }
+        return;
+    }
+    if (ev.event_type == logged_type) return;
+    logged_type = ev.event_type;
+    slog("[psbtn] event type=%#x d0=%02x %02x %02x %02x d8=%02x %02x %02x %02x\n",
+         ev.event_type, ev.data[0], ev.data[1], ev.data[2], ev.data[3],
+         ev.data[8], ev.data[9], ev.data[10], ev.data[11]);
+    if (ev.event_type == 0x20000001) {
+        int menu = atomic_load(&g_ps_menu_open) ? 0 : 1;
+        atomic_store(&g_ps_menu_open, menu);
+        atomic_fetch_add(&g_ps_seq, 1);
+        slog("[psbtn] toggle menu=%d\n", menu);
+    }
+}
+
 static void *pad_thread(void *arg) {
     (void)arg;
     int32_t user = -1;
@@ -80,6 +110,7 @@ static void *pad_thread(void *arg) {
 
     while (atomic_load(&g_running)) {
         probe_ui_status();
+        probe_system_event();
         if (handle < 0) {
             if (user >= 0) handle = scePadOpen(user, 0, 0, NULL);
             if (handle < 0) {
