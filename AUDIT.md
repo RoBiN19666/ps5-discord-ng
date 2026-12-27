@@ -48,9 +48,17 @@
   `26.12.27y`.
 - На момент публикации 27y консоль снова работала на `27t` и вела активный
   Go Live, поэтому payload не перезапускался. Файл
-  `/data/discord-ng/ps5-discord-ng-27y.elf` загружен; `native_watch.pending`
-  ещё лежит в `/data/discord-ng` и будет удалён при первом же запуске 27y.
-  Нужна live-проверка PiP и веб-просмотра на 27y.
+  `/data/discord-ng/ps5-discord-ng-27y.elf` был загружен; нужна live-проверка
+  PiP и веб-просмотра на 27y.
+- По разрешению пользователя 27y был запущен через `ps5-tools` (elfldr).
+  Лог подтвердил:
+  `software H.264 decoder (edge264) selected; hardware_opt_in=0` при
+  `direct memory pool=12736512 KiB`, то есть аппаратный путь 27x больше не
+  выбирается. Старый `native_watch.pending` остался в `/data/discord-ng`
+  (27y его не пересоздаёт) и был удалён через `ps5-tools`. Попытка нативного
+  просмотра стрима из общего списка вернула
+  `Stream unavailable (unauthorized)` (пользователь не в том voice-канале),
+  поэтому это ещё не проверка PiP; нужен стрим друга в текущем звонке.
 
 ## 27x: диагностика AudioOut route/volume
 
