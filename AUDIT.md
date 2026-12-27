@@ -1,10 +1,47 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
 Дата: 27.12.2026
-База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 28h; версия `26.12.28h`.
+База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 28j; версия `26.12.28j`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 28j: Control Center AppState и нативная Linking
+
+После 28i удалось получить рабочий признак открытого PS-меню:
+
+- action-cards app (Control Center) prelude логирует `RN.AppState`;
+- при открытом PS-меню action-cards app `active`, после закрытия —
+  `background/inactive`;
+- `/api/clientlog` разбирает `ac appstate ...` в `g_ac_app_active`;
+  `/api/overlay` и `/api/pip?meta` при `g_ac_app_active` отдают
+  `system_ui=true`. Live-проверка: при открытом PS-меню API вернул
+  `system_ui=true`, после закрытия — `false`.
+- Это должно скрывать full при открытом Control Center даже без pad.
+
+Также в action-cards prelude найден React Native deep-link модуль:
+`VshNMApplicationLinkingPSModule` (`linking source cache`). При открытии
+меню вручную initial URL был `other`; для Watch-кнопки уведомления ещё
+нужен live-стрим или тестовый notification, чтобы проверить, приходит ли
+`dng_t`/`dng_mode` и запускается ли просмотр без браузера.
+
+Ограничения:
+
+- NPXS40297 overlay app не загрузился ни после ShellUI reload, ни при
+  запуске Tricky Towers; тестовый full-кадр не отобразился. Нужен
+  активный участник/стрим или отдельный запуск overlay-приложения;
+- pad из payload недоступен (user service ошибка), `GetAppTitleId` для
+  0x2007/0x6007 возвращает ошибку, `sceSystemServiceReceiveEvent` —
+  ошибку; LncUtil-путь перезапуска Control Center не подтверждён;
+- `ui64` status остаётся 0x20010, AppState самого overlay-приложения —
+  inactive; для PS-меню используется именно AppState Control Center.
+
+В 28j добавлены: AC AppState-логи и серверный разбор, endpoint
+`/api/actioncards/restart` (отказывается, если title не подтверждён),
+diagnostic-логи LncUtil/PSButton.
+
+Сборка 28j: `OK -> out/ps5-discord-ng.elf (8401024 bytes)`, версия
+`26.12.28j`; `check_js` и `notify_json_selftest` прошли.
 
 ## 28h: PS-button events и фактическая проверка AppState/UI-status
 

@@ -63,6 +63,7 @@ static volatile int g_pip_full = 0;
 static int g_pip_enabled = 1;
 static int g_stream_volume = 80;
 static int g_stream_muted = 0;
+static volatile int g_ac_app_active = 0;
 static pthread_mutex_t g_cfg_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 /* One-shot Watch tokens for native PS5 stream notifications.  The local
@@ -597,6 +598,12 @@ static void handle_client(int cfd) {
         send_http(cfd, 204, "text/plain", "", 0);
     } else if (strcmp(path, "/api/noop") == 0) {
         send_http(cfd, 200, "application/json", "{}", 2);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/actioncards/restart") == 0) {
+        int rc = pad_monitor_restart_control_center();
+        const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
+        send_http(cfd, rc == 0 ? 200 : 409, "application/json", body, strlen(body));
+        close(cfd);
+        return;
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/notify/resend") == 0) {
         char key[192] = {0}, name[128] = {0};
         if (!stream_gw_get_current_stream(key, sizeof(key), name, sizeof(name))) {
@@ -613,7 +620,14 @@ static void handle_client(int cfd) {
                (path[14] == '\0' || path[14] == '?')) {
         char msg[240] = {0};
         parse_qstr(path, "m", msg, sizeof(msg));
-        if (msg[0]) slog("[client] %s\n", msg);
+        if (msg[0]) {
+            if (strstr(msg, "ac appstate")) {
+                if (strstr(msg, "inactive") || strstr(msg, "background") ||
+                    strstr(msg, "uninitialized")) g_ac_app_active = 0;
+                else if (strstr(msg, "active")) g_ac_app_active = 1;
+            }
+            slog("[client] %s\n", msg);
+        }
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
         close(cfd);
         return;
@@ -804,6 +818,7 @@ static void handle_client(int cfd) {
         if (qparam_value(path, "meta")) {
             char meta[1024], name[128], jname[1024];
             int sysui = stream_gw_system_ui_state();
+            if (g_ac_app_active) sysui = 1;
             if (pad_monitor_ps_menu_open()) sysui = 1;
             int seen = stream_gw_system_ui_seen();
             int pip_w = 0, pip_h = 0;
@@ -1117,6 +1132,7 @@ static void handle_client(int cfd) {
         stream_gw_get_live_names_json_alloc(&live);
         const char *live_json = live ? live : "[]";
         int sysui = stream_gw_system_ui_state();
+        if (g_ac_app_active) sysui = 1;
         if (pad_monitor_ps_menu_open()) sysui = 1;
         char resp[4096];
         int rlen = snprintf(resp, sizeof(resp),

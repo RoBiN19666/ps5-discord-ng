@@ -2,6 +2,7 @@
 #include "stream_log.h"
 
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,12 @@ typedef struct {
     uint8_t data[8192];
 } system_service_event_t;
 extern int sceSystemServiceReceiveEvent(system_service_event_t *event);
+extern int sceLncUtilInitialize(void);
+extern int sceLncUtilGetAppId(const char *titleId);
+extern int sceLncUtilIsAppLaunched(const char *titleId, bool *launched);
+extern int sceLncUtilGetAppTitleId(int32_t appId, char *titleId);
+extern int sceLncUtilKillApp(uint32_t appId);
+extern int sceShellCoreUtilRequestRebootApp(int32_t appId);
 
 #define PS_BUTTON_BIT 0x00010000u
 
@@ -91,6 +98,52 @@ static void probe_system_event(void) {
     }
 }
 
+static void probe_lnc_apps(void) {
+    static int initialized = 0;
+    static int logged = 0;
+    static int last_40036 = -1, last_40297 = -1;
+    if (!initialized) {
+        initialized = 1;
+        int irc = sceLncUtilInitialize();
+        int aid = sceLncUtilGetAppId("NPXS40036");
+        char t1[16] = {0}, t2[16] = {0};
+        int r1 = sceLncUtilGetAppTitleId(0x2007, t1);
+        int r2 = sceLncUtilGetAppTitleId(0x6007, t2);
+        slog("[lnc] init=%d 40036_id=%d 2007=%s(%d) 6007=%s(%d)\n",
+             irc, aid, t1, r1, t2, r2);
+    }
+    bool a = false, b = false;
+    int rca = sceLncUtilIsAppLaunched("NPXS40036", &a);
+    int rcb = sceLncUtilIsAppLaunched("NPXS40297", &b);
+    int va = (rca == 0) ? (a ? 1 : 0) : -1;
+    int vb = (rcb == 0) ? (b ? 1 : 0) : -1;
+    if (!logged || va != last_40036 || vb != last_40297) {
+        logged = 1;
+        last_40036 = va;
+        last_40297 = vb;
+        slog("[lnc] 40036=%d(rc=%d) 40297=%d(rc=%d)\n", va, rca, vb, rcb);
+    }
+}
+
+int pad_monitor_restart_control_center(void) {
+    sceLncUtilInitialize();
+    int32_t id = sceLncUtilGetAppId("NPXS40036");
+    if (id < 0) id = 0x2007;
+    char title[16] = {0};
+    int rc = sceLncUtilGetAppTitleId(id, title);
+    if (rc != 0 || strcmp(title, "NPXS40036") != 0) {
+        slog("[lnc] restart action-cards refused id=%d title=%s rc=%d\n", id, title, rc);
+        return -1;
+    }
+    rc = sceShellCoreUtilRequestRebootApp(id);
+    slog("[lnc] request reboot action-cards id=%d rc=%d\n", id, rc);
+    if (rc != 0) {
+        rc = sceLncUtilKillApp((uint32_t)id);
+        slog("[lnc] kill action-cards id=%d rc=%d\n", id, rc);
+    }
+    return rc;
+}
+
 static void *pad_thread(void *arg) {
     (void)arg;
     int32_t user = -1;
@@ -111,6 +164,7 @@ static void *pad_thread(void *arg) {
     while (atomic_load(&g_running)) {
         probe_ui_status();
         probe_system_event();
+        probe_lnc_apps();
         if (handle < 0) {
             if (user >= 0) handle = scePadOpen(user, 0, 0, NULL);
             if (handle < 0) {

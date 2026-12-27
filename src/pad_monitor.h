@@ -20,6 +20,7 @@ uint32_t pad_monitor_ps_seq(void);
  * has not been closed by another PS press yet. */
 int pad_monitor_ps_menu_open(void);
 void pad_monitor_menu_clear(void);
+int pad_monitor_restart_control_center(void);
 
 /* Last raw button word seen, for diagnostics. */
 uint32_t pad_monitor_buttons(void);
