@@ -37,10 +37,15 @@ first`, затем OP 19 и повторный OP 18.
   `26.12.27z`.
 - 27z загружен в `/data/discord-ng/ps5-discord-ng-27z.elf`; для старого
   call-стрима создан `/data/discord-ng/pending_stream.key` с ключом
-  `call:<channel_id>:<user_id>`. Консоль пока остаётся на 27y (idle, Go Live
-  не запущен), потому что повторный перезапуск без отдельного разрешения не
-  делался. 27z включает и исправление 27y (Edge264 по умолчанию), и очистку
-  старого Go Live; для проверки нужно загрузить 27z и нажать Go Live.
+  `call:<channel_id>:<user_id>`. 27z включает и исправление 27y (Edge264 по
+  умолчанию), и очистку старого Go Live; для проверки нужно нажать Go Live.
+- С разрешения пользователя 27z всё-таки запущен («загрузить 27z, Go Live не
+  запускать»). Лог: `direct memory pool=0 KiB`,
+  `software H.264 decoder (edge264) selected; hardware_opt_in=0`. На момент
+  проверки `in_voice=false`, `game_title=""`, Go Live `idle`;
+  `/data/discord-ng/pending_stream.key` сохранён. Очистка старого Go Live и
+  PiP на 27z ещё не проверялись live — пользователь не запускал Go Live и не
+  стартовал стрим друга.
 
 ## 27y: возврат нативного PiP и защита веб-просмотра от зависания
 
