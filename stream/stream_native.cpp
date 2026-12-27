@@ -529,7 +529,7 @@ void sw_drain_frames(void) {
         if (!stream_http_pip_enabled()) continue;
         static uint64_t last_jpeg = 0;
         uint64_t t = now_ms();
-        if (last_jpeg && t - last_jpeg < 180) continue;
+        if (last_jpeg && t - last_jpeg < 15) continue;
         if (!fr.samples[0] || !fr.samples[1] || !fr.samples[2] ||
             fr.width_Y <= 0 || fr.height_Y <= 0 ||
             fr.stride_Y <= 0 || fr.stride_C <= 0) continue;
@@ -759,7 +759,7 @@ void *video_thread(void *) {
                 need_keyframe();
             } else if (stream_http_pip_enabled()) {
                 uint64_t t = now_ms();
-                if (!last_jpeg || t - last_jpeg >= 180) {
+                if (!last_jpeg || t - last_jpeg >= 15) {
                     last_jpeg = t;
                     present_picture(out, item.w, item.h);
                 }

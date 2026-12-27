@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -417,20 +418,39 @@ static void handle_client(int cfd) {
         stream_view_http_stream(cfd, 1);
         close(cfd);
         return;
-    } else if (strcmp(path, "/api/pip") == 0) {
-        char *pbuf = NULL;
-        int plen = stream_pip_get_json_alloc(&pbuf);
-        if (plen >= 0 && pbuf) send_http(cfd, 200, "application/json", pbuf, (size_t)plen);
-        else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
-        free(pbuf);
+    } else if (strncmp(path, "/api/pip", 8) == 0 &&
+               (path[8] == '\0' || path[8] == '?')) {
+        if (qparam_value(path, "meta")) {
+            char meta[32];
+            int mlen = snprintf(meta, sizeof(meta), "{\"seq\":%u}", stream_pip_seq());
+            if (mlen > 0) send_http(cfd, 200, "application/json", meta, (size_t)mlen);
+            else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
+        } else {
+            char *pbuf = NULL;
+            int plen = stream_pip_get_json_alloc(&pbuf);
+            if (plen >= 0 && pbuf) send_http(cfd, 200, "application/json", pbuf, (size_t)plen);
+            else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
+            free(pbuf);
+        }
     } else if (strncmp(path, "/api/pip.jpg", 12) == 0 &&
                (path[12] == '\0' || path[12] == '?')) {
         uint8_t *jpg = NULL;
         size_t jlen = 0;
         if (stream_pip_copy_jpeg(&jpg, &jlen) == 0 && jpg && jlen) {
             static int first_logged;
+            static unsigned long long img_count;
+            static uint64_t img_t0;
             if (!first_logged++) {
                 slog("[pip] serving first JPEG over HTTP (%zu bytes)\n", jlen);
+            }
+            struct timespec its;
+            clock_gettime(CLOCK_MONOTONIC, &its);
+            uint64_t now = (uint64_t)its.tv_sec * 1000ULL + (uint64_t)(its.tv_nsec / 1000000ULL);
+            if (!img_t0) img_t0 = now;
+            img_count++;
+            if ((img_count % 120ULL) == 0 && now > img_t0) {
+                slog("[pip] HTTP JPEG frames=%llu avg_fps=%.1f\n", img_count,
+                     (double)img_count * 1000.0 / (double)(now - img_t0));
             }
             send_http(cfd, 200, "image/jpeg", (const char *)jpg, jlen);
             free(jpg);

@@ -115,6 +115,13 @@ int stream_pip_is_fresh(void) {
     return fresh;
 }
 
+uint32_t stream_pip_seq(void) {
+    pthread_mutex_lock(&g_mtx);
+    uint32_t seq = g_seq;
+    pthread_mutex_unlock(&g_mtx);
+    return seq;
+}
+
 int stream_pip_copy_jpeg(uint8_t **out, size_t *out_len) {
     if (!out || !out_len) return -1;
     *out = NULL;

@@ -30,6 +30,9 @@ void stream_pip_clear(void);
 /* True while a frame was received recently (3 s freshness window). */
 int stream_pip_is_fresh(void);
 
+/* Monotonic PiP frame counter (used by the lean metadata poll). */
+uint32_t stream_pip_seq(void);
+
 /* {"seq":N,"jpeg":"<base64>"} while fresh, otherwise {"seq":0}.
  * Allocates a NUL-terminated buffer into *out (caller frees). */
 int stream_pip_get_json_alloc(char **out);
