@@ -595,7 +595,9 @@ static void handle_client(int cfd) {
     } else if (strcmp(method, "GET") == 0 && strncmp(path, "/api/notify/watch", 17) == 0 &&
                (path[17] == '\0' || path[17] == '?')) {
         char tok[32] = {0}, key[192] = {0};
+        char mode[16] = {0};
         parse_qstr(path, "t", tok, sizeof(tok));
+        parse_qstr(path, "mode", mode, sizeof(mode));
         if (notify_token_take(tok, key, sizeof(key)) != 0) {
             static const char expired[] =
                 "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
@@ -613,6 +615,17 @@ static void handle_client(int cfd) {
         stream_gw_get_stream_name(key, name, sizeof(name));
         if (!name[0]) snprintf(name, sizeof(name), "the stream");
         html_escape(name, ename, sizeof(ename));
+        const char *want_mode = mode[0] ? mode : "full";
+        if (strcmp(want_mode, "full") == 0 || strcmp(want_mode, "pip") == 0) {
+            pthread_mutex_lock(&g_cfg_mtx);
+            ov_load_cfg_locked();
+            snprintf(g_pip_size, sizeof(g_pip_size), "%s",
+                     strcmp(want_mode, "full") == 0 ? "full" : "small");
+            g_pip_enabled = 1;
+            ov_save_cfg_locked();
+            pthread_mutex_unlock(&g_cfg_mtx);
+            slog("[notify] Watch action mode=%s\n", want_mode);
+        }
         uint32_t sid = 0;
         int rc = stream_view_start_watch(key, 1, &sid, err, sizeof(err));
         if (rc != 0) {
@@ -647,10 +660,11 @@ static void handle_client(int cfd) {
             "button{border:0;border-radius:10px;background:#5865f2;color:#fff;font:inherit;font-weight:700;"
             "padding:11px 18px;margin-top:8px}</style>"
             "<div class=card><span class=badge>DISCORD</span><h1>Watching %s</h1>"
-            "<p>The stream is opening in the PS5 PiP window. Press the PS button to open Game Base; "
-            "the stream stays pinned while you play.</p>"
-            "<button onclick=\"window.close()\">Close</button></div>",
-            ename);
+            "<p>The stream is opening %s. Press the PS button to open Game Base; "
+            "the stream stays active while you play.</p>"
+            "<button onclick=\"window.close()\">Close</button></div>"
+            "<script>setTimeout(function(){try{window.close();}catch(e){}},1500);</script>",
+            ename, strcmp(want_mode, "full") == 0 ? "in full screen" : "in the PS5 PiP window");
         send_http(cfd, 200, "text/html; charset=utf-8", page, strlen(page));
         close(cfd);
         return;

@@ -15,10 +15,11 @@ void stream_notify_stream_started(const char *name, const char *stream_key);
  * ShellUI crash-recovery path while the user re-verifies the feature. */
 void stream_notify_set_enabled(int on);
 
-/* Build the native notification JSON without touching the console.  A
- * non-empty token adds the one-shot Watch action.  Returns 0 on success. */
+/* Build the native notification JSON without touching the console.  Non-empty
+ * tokens add one-shot full-screen and PiP Watch actions.  Returns 0 on success. */
 int stream_notify_build_json(const char *name, const char *stream_key,
-                             const char *token, int have_icon,
+                             const char *token_full, const char *token_pip,
+                             int have_icon,
                              char *out, size_t cap);
 
 #ifdef __cplusplus

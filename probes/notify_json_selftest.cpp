@@ -18,7 +18,8 @@ static void check(int ok, const char *what) {
 int main() {
     char buf[8192];
     const char *name = "Alice \"A\"";
-    if (stream_notify_build_json(name, "call:123:456", "deadbeef", 1, buf, sizeof(buf))) {
+    if (stream_notify_build_json(name, "call:123:456", "deadbeef", "cafebabe",
+                                 1, buf, sizeof(buf))) {
         std::fprintf(stderr, "notify json self-test: build failed\n");
         return 1;
     }
@@ -38,14 +39,18 @@ int main() {
         check(view["message"]["body"] == std::string("Alice \"A\" started streaming"), "message");
         check(view["icon"]["type"] == "Url", "icon url");
         check(view["icon"]["parameters"]["url"] == "/user/data/notifi/dng_discord.png", "icon path");
-        check(view["actions"].is_array() && view["actions"].size() == 2, "two actions");
+        check(view["actions"].is_array() && view["actions"].size() == 3, "three actions");
         check(view["actions"][0]["actionType"] == "DeepLink", "watch action type");
         check(view["actions"][0]["defaultFocus"] == true, "watch focus");
         check(view["actions"][0]["parameters"]["actionUrl"] ==
-                  "http://127.0.0.1:8099/api/notify/watch?t=deadbeef",
+                  "http://127.0.0.1:8099/api/notify/watch?t=deadbeef&mode=full",
               "watch action URL");
-        check(view["actions"][1]["actionName"] == "Open Discord", "open discord action");
-        check(view["actions"][1]["parameters"]["actionUrl"] == "psgm:play?id=NPXS40036",
+        check(view["actions"][1]["actionName"] == "Watch in PiP", "PiP action");
+        check(view["actions"][1]["parameters"]["actionUrl"] ==
+                  "http://127.0.0.1:8099/api/notify/watch?t=cafebabe&mode=pip",
+              "PiP action URL");
+        check(view["actions"][2]["actionName"] == "Open Discord", "open discord action");
+        check(view["actions"][2]["parameters"]["actionUrl"] == "psgm:play?id=NPXS40036",
               "open discord URL");
         check(j["createdDateTime"].is_string(), "timestamp");
         check(j["isSummaryProhibited"] == true, "notification stays standalone");
@@ -53,7 +58,7 @@ int main() {
               "local id");
     }
 
-    if (stream_notify_build_json("Bob", "guild:1:2", "", 0, buf, sizeof(buf))) {
+    if (stream_notify_build_json("Bob", "guild:1:2", "", "", 0, buf, sizeof(buf))) {
         std::fprintf(stderr, "notify json self-test: second build failed\n");
         return 1;
     }
@@ -68,7 +73,7 @@ int main() {
     }
 
     char tiny[8];
-    check(stream_notify_build_json("Bob", "guild:1:2", "x", 1, tiny, sizeof(tiny)) != 0,
+    check(stream_notify_build_json("Bob", "guild:1:2", "x", "y", 1, tiny, sizeof(tiny)) != 0,
           "small output buffer rejected");
 
     if (fails) return 1;

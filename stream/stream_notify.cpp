@@ -62,12 +62,17 @@ extern "C" void stream_notify_stream_started(const char *name, const char *strea
         return;
     }
 
-    char token[24] = {0};
-    int have_action = (stream_http_notify_token_create(stream_key, token, sizeof(token)) == 0 &&
-                       token[0]);
+    char token_full[24] = {0}, token_pip[24] = {0};
+    int have_full = (stream_http_notify_token_create(stream_key, token_full,
+                                                     sizeof(token_full)) == 0 &&
+                     token_full[0]);
+    int have_pip = (stream_http_notify_token_create(stream_key, token_pip,
+                                                    sizeof(token_pip)) == 0 &&
+                    token_pip[0]);
     int have_icon = ensure_icon();
     char payload[8192];
-    if (stream_notify_build_json(name, stream_key, have_action ? token : "", have_icon,
+    if (stream_notify_build_json(name, stream_key, have_full ? token_full : "",
+                                 have_pip ? token_pip : "", have_icon,
                                  payload, sizeof(payload)) != 0) {
         fallback_debug(name);
         return;

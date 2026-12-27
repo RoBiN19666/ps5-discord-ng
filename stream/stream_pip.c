@@ -9,7 +9,7 @@
 #include <time.h>
 
 #define PIP_MAX_BYTES (512u * 1024u)
-#define PIP_FRESH_MS  3000ULL
+#define PIP_FRESH_MS  6000ULL
 
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_jpeg;

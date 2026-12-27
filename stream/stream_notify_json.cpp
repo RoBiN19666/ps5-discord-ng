@@ -24,7 +24,8 @@ uint64_t notification_id(const std::string &key) {
 } // namespace
 
 extern "C" int stream_notify_build_json(const char *name, const char *stream_key,
-                                        const char *token, int have_icon,
+                                        const char *token_full, const char *token_pip,
+                                        int have_icon,
                                         char *out, size_t cap) {
     if (!name || !*name || !stream_key || !*stream_key || !out || cap == 0) return -1;
     try {
@@ -42,11 +43,12 @@ extern "C" int stream_notify_build_json(const char *name, const char *stream_key
         }
         view["subMessage"] = {{"body", "Discord"}};
         view["message"] = {{"body", std::string(name) + " started streaming"}};
-        view["extraMessage"] = {{"body", "Tap Watch to join the stream"}};
+        view["extraMessage"] = {{"body", "Watch full screen or in the PiP window"}};
 
         json actions = json::array();
-        if (token && *token) {
-            std::string url = "http://127.0.0.1:8099/api/notify/watch?t=" + std::string(token);
+        if (token_full && *token_full) {
+            std::string url = "http://127.0.0.1:8099/api/notify/watch?t=" +
+                              std::string(token_full) + "&mode=full";
             actions.push_back({
                 {"actionName", "Watch stream"},
                 {"actionType", "DeepLink"},
@@ -54,10 +56,20 @@ extern "C" int stream_notify_build_json(const char *name, const char *stream_key
                 {"parameters", {{"actionUrl", url}}}
             });
         }
+        if (token_pip && *token_pip) {
+            std::string url = "http://127.0.0.1:8099/api/notify/watch?t=" +
+                              std::string(token_pip) + "&mode=pip";
+            actions.push_back({
+                {"actionName", "Watch in PiP"},
+                {"actionType", "DeepLink"},
+                {"defaultFocus", false},
+                {"parameters", {{"actionUrl", url}}}
+            });
+        }
         actions.push_back({
             {"actionName", "Open Discord"},
             {"actionType", "DeepLink"},
-            {"defaultFocus", !(token && *token)},
+            {"defaultFocus", !((token_full && *token_full) || (token_pip && *token_pip))},
             {"parameters", {{"actionUrl", "psgm:play?id=NPXS40036"}}}
         });
         view["actions"] = actions;
