@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef SCE_NOTIFICATION_LOCAL_USER_ID_SYSTEM
 #define SCE_NOTIFICATION_LOCAL_USER_ID_SYSTEM 0xFE
@@ -45,6 +46,16 @@ void fallback_debug(const char *name) {
 
 extern "C" void stream_notify_stream_started(const char *name, const char *stream_key) {
     if (!name || !*name) return;
+    /* Diagnostic escape hatch: keep the notification code itself out of the
+     * picture while isolating a ShellUI crash without rebuilding. */
+    if (access("/data/discord-ng/disable_native_notifications", F_OK) == 0) {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            slog("[notify] native stream notifications disabled by marker\n");
+        }
+        return;
+    }
     if (!__atomic_load_n(&g_native_notify_enabled, __ATOMIC_RELAXED)) return;
     if (!stream_key || !*stream_key || strlen(name) > 128) {
         fallback_debug(name);
