@@ -24,6 +24,18 @@
   нового ELF (или разрешение на перезапуск, когда Go Live остановлен).
 - Сборка 27x: `OK -> out/ps5-discord-ng.elf (8398864 bytes)`, версия
   `26.12.27x`.
+- Пользователь загрузил на консоль `27x (ff9154b)`. Лог запуска:
+  `direct memory pool=12736512 KiB`, `videodec compute memory query=0 size=4805376`,
+  то есть на этот раз аппаратный VideoDec2-путь доступен (в 27t было
+  `direct memory pool=0`). При первом `CALL_CREATE`:
+  `[sfx] interface route output=0 channel=2 volume=-1 reroutes=6` до вывода
+  сэмплов; тестовый `POST /api/sfx/test?cue=join` вернул `{"ok":true}`.
+  Слышимость этого теста пока не подтверждена пользователем.
+- Через ~6 с после старта 27x, во время выхода из GTA VI, был один
+  `SceShellUI crashed/restarted (new pid=153)`; payload переустановил хуки
+  (`Reinstalled into SceShellUI pid 153 OK`), safe mode не срабатывал
+  (одного рестарта недостаточно). Это не та серия падений, что была в 27t
+  во время PiP.
 
 ## 27w: Discord-звуки — проверка на живой консоли и исправление вывода
 
