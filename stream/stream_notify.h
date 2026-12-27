@@ -1,0 +1,24 @@
+#ifndef STREAM_NOTIFY_H
+#define STREAM_NOTIFY_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Show a native PS5 notification for a stream started by another user.
+ * stream_key is the Discord stream key used by the Watch action. */
+void stream_notify_stream_started(const char *name, const char *stream_key);
+
+/* Build the native notification JSON without touching the console.  A
+ * non-empty token adds the one-shot Watch action.  Returns 0 on success. */
+int stream_notify_build_json(const char *name, const char *stream_key,
+                             const char *token, int have_icon,
+                             char *out, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

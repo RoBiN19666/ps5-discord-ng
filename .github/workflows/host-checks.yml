@@ -21,13 +21,26 @@ jobs:
         run: |
           cc -Istream probes/http_guard_selftest.c -o /tmp/http_guard_selftest
           /tmp/http_guard_selftest
+      - name: Native notification JSON self-test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nlohmann-json3-dev
+          c++ -std=c++17 -Istream probes/notify_json_selftest.cpp \
+              stream/stream_notify_json.cpp -o /tmp/notify_json_selftest
+          /tmp/notify_json_selftest
       - name: Check vendored dependency provenance
         run: |
           test -f third_party/edge264/SOURCE_COMMIT.txt
           grep -Eq '^[0-9a-f]{40} ' third_party/edge264/SOURCE_COMMIT.txt
           test -f third_party/edge264/LICENSE_BSD.txt
+          test -f third_party/edge264/LOCAL_PATCHES.md
           test -f licenses/GPL-3.0.txt
           test -f THIRD_PARTY_LICENSES.txt
+          test -f stream/sounds/user_join.pcm
+          test -f stream/sounds/user_leave.pcm
+          test -f stream/sounds/stream_started.pcm
+          test -f stream/sounds/stream_ended.pcm
+          test -f stream/sounds/discord_notify.png
 
   mp4:
     runs-on: ubuntu-latest
@@ -38,6 +51,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
       - run: bash probes/run_mp4_tests.sh
+
+  edge264:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run Edge264 ASan integration test
+        run: bash probes/run_edge264_tests.sh
 
   rtp:
     runs-on: ubuntu-latest

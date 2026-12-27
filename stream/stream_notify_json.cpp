@@ -1,0 +1,103 @@
+#include "stream_notify.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <string>
+
+namespace {
+
+using json = nlohmann::json;
+
+uint64_t notification_id(const std::string &key) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : key) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+} // namespace
+
+extern "C" int stream_notify_build_json(const char *name, const char *stream_key,
+                                        const char *token, int have_icon,
+                                        char *out, size_t cap) {
+    if (!name || !*name || !stream_key || !*stream_key || !out || cap == 0) return -1;
+    try {
+        json view;
+        if (have_icon) {
+            view["icon"] = {
+                {"type", "Url"},
+                {"parameters", {{"url", "/user/data/notifi/dng_discord.png"},
+                                {"iconSize", "Square"}}}
+            };
+        } else {
+            view["icon"] = {
+                {"type", "Predefined"},
+                {"parameters", {{"icon", "share_screen"}}}
+            };
+        }
+        view["subMessage"] = {{"body", "Discord"}};
+        view["message"] = {{"body", std::string(name) + " started streaming"}};
+        view["extraMessage"] = {{"body", "Tap Watch to join the stream"}};
+
+        json actions = json::array();
+        if (token && *token) {
+            std::string url = "http://127.0.0.1:8099/api/notify/watch?t=" + std::string(token);
+            actions.push_back({
+                {"actionName", "Watch stream"},
+                {"actionType", "DeepLink"},
+                {"defaultFocus", true},
+                {"parameters", {{"actionUrl", url}}}
+            });
+        }
+        actions.push_back({
+            {"actionName", "Open Discord"},
+            {"actionType", "DeepLink"},
+            {"defaultFocus", !(token && *token)},
+            {"parameters", {{"actionUrl", "psgm:play?id=NPXS40036"}}}
+        });
+        view["actions"] = actions;
+
+        time_t now = time(nullptr);
+        struct tm tmv;
+        gmtime_r(&now, &tmv);
+        char created[40];
+        strftime(created, sizeof(created), "%Y-%m-%dT%H:%M:%S.000Z", &tmv);
+        std::string id = std::to_string(notification_id(stream_key));
+
+        json raw = {
+            {"viewTemplateType", "InteractiveToastTemplateB"},
+            {"channelType", "Downloads"},
+            {"useCaseId", "IDC"},
+            {"toastOverwriteType", "No"},
+            {"isImmediate", true},
+            {"priority", 100},
+            {"soundEffect", "none"},
+            {"viewData", view},
+            {"platformViews", {
+                {"previewDisabled", {
+                    {"viewData", {
+                        {"icon", view["icon"]},
+                        {"message", {{"body", std::string(name) + " started streaming"}}}
+                    }}
+                }}
+            }}
+        };
+        json root = {
+            {"rawData", raw},
+            {"createdDateTime", created},
+            {"localNotificationId", id}
+        };
+        std::string payload = root.dump(-1, ' ', false, json::error_handler_t::replace);
+        if (payload.size() + 1 > cap) return -1;
+        memcpy(out, payload.c_str(), payload.size() + 1);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}

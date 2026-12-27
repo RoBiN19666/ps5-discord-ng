@@ -29,6 +29,9 @@ void stream_view_stop_watch(uint32_t sid);
  * *out (caller frees with free()).  Returns its length or -1. */
 int stream_view_info_json_alloc(char **out);
 
+/* Current watched stream's display name.  Returns 0 when a name is available. */
+int stream_view_get_name(char *out, size_t cap);
+
 /* Serve /api/watch/video.m4s (audio=0) or /api/watch/audio.m4s (audio=1) on
  * an accepted connection, including the HTTP response headers.  Blocks until
  * the session ends or the client disconnects. */

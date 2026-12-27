@@ -496,3 +496,14 @@ Copyright (C) John Tornblom
 
 GNU General Public License, version 3 or later, unless a file says otherwise.
 See licenses/GPL-3.0.txt
+
+================================================================================
+Discord interface sounds and notification icon - Discord, Inc.
+================================================================================
+
+The four cues in stream/sounds/*.pcm and the notification icon
+stream/sounds/discord_notify.png are assets of Discord, Inc.  They are bundled
+for compatibility with the Discord client and are not covered by this
+repository's MIT license.  Source asset URLs and SHA-256 values are recorded in
+stream/sounds/README.md.  Do not redistribute them separately without checking
+Discord's terms.

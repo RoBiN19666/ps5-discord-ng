@@ -1,10 +1,73 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
 Дата: 27.12.2026
-База: `90978b2` + незакоммиченные изменения; версия `26.12.27q`.
+База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 27s; версия `26.12.27s`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 27s: Edge264 input padding и безопасный teardown
+
+- **Найден и исправлен overread на входе Edge264.** `edge264_find_start_code`
+  использует 16-байтовые векторные загрузки и читает до 15 байт до/после
+  логического буфера. `stream_native.cpp` теперь добавляет по 16 байт слева и
+  справа к AU (`Au::data`) и к каждому NAL-буферу, который передаётся
+  `edge264_decode_NAL`; это подтверждено ASan-тестом. В `sw_decode_nal` для
+  обратной совместимости сохранён 4-байтовый start code в конце NAL.
+- **Найден и исправлен UAF при освобождении декодера.** В
+  `third_party/edge264/edge264.c` `edge264_free` вызывал `pthread_cancel` и
+  сразу разрушал mutex/cond и освобождал декодер, не дожидаясь worker-потоков.
+  Локальный backport (с опорой на более новый upstream cooperative shutdown)
+  заменяет это на флаг `quit`, broadcast и `pthread_join`; worker проверяет
+  `quit` и выходит. Патч описан в
+  `third_party/edge264/LOCAL_PATCHES.md`.
+- **Добавлен ASan-тест.** `probes/edge264_fuzz.c` + `probes/run_edge264_tests.sh`
+  проверяют валидный H.264 sample с 2 потоками и полным освобождением; CI job
+  `edge264` запускает его. Вручную можно включить мутационный режим
+  (`DNG_EDGE264_FUZZ=1`).
+- **Остаточный риск F6/F12.** Мутационный режим на вендоренном коммите
+  Edge264 находит падения/зависания на повреждённых slice-данных (включая
+  зависание `edge264_flush`), поэтому F6 полностью не закрыт: process isolation
+  и полноценный fuzz-проход декодера не сделаны. Для недоверенных стримеров
+  по-прежнему рекомендуется **Stream PiP Off** (браузерный декодер).
+- Сборка 27s: `OK -> out/ps5-discord-ng.elf (8398552 bytes)`, версия
+  `26.12.27s`.
+
+## 27r: upstream merge, native stream notifications, Discord sounds и UI
+
+- **Upstream актуализирован.** Локальная ветка включает `origin/main` на
+  `beba7ba` (upstream 26.12.26b) через merge-коммит `3b58896`. Сохранены
+  локальные исправления 27q и перенесены upstream-изменения: пресеты
+  1440p30 12 Mbps / 4K30 15 Mbps (с миграцией старого `quality.cfg`),
+  WebSocket/JSON-исправления, подпись PlayStation в Rich Presence и
+  документация зависимостей. Полная история upstream теперь в ветке.
+- **Нативные уведомления о стримах.** Вместо debug-toast (`sceKernelSendNotificationRequest`)
+  используется `sceNotificationSend` с `InteractiveToastTemplateB`, иконкой
+  Discord и оригинальным звуком старта стрима. Уведомление появляется, когда
+  участник текущего голосового канала/звонка начинает Go Live. Действия:
+  `Watch stream` (одноразовая локальная ссылка, запускает нативный watch на PS5)
+  и `Open Discord` (`psgm:play?id=NPXS40036`, попытка открыть native action card).
+  При недоступности нативного API остаётся debug-fallback.
+- **Звуки.** В ELF встроены оригинальные Discord-звуки join/leave/stream start/end
+  (48 kHz stereo S16). Играются через отдельный `sceAudioOut` порт
+  (main port 1, fallback BGM port 0); звук самого уведомления отключён
+  (`soundEffect: none`). События: self join/leave, peer join/leave в guild и
+  DM/group call, self Go Live start/end и peer stream start/end.
+  Включение/выключение: **Voice Overlay → Interface Sounds**
+  или web **Voice overlay → Interface sounds**. Источники и SHA-256 — в
+  `stream/sounds/README.md`; ассеты Discord не покрываются MIT-лицензией.
+- **UI.** В native Go Live меню у Watch-пунктов появились иконки, CTA показывает
+  активность при live/watching, PiP получил LIVE-заголовок с именем стримера,
+  web-панель и viewer используют иконку Discord/LIVE-бейдж. Добавлен
+  `/discord.png` из встроенной иконки.
+- **Проверки.** `bash src/build_payload.sh` → `OK -> out/ps5-discord-ng.elf
+  (8398496 bytes)`, версия `26.12.27r`; embedded JS (5 файлов), JSON escape,
+  HTTP guard, RTP/extension, RTP discovery, MP4 OOM/valid и новый
+  `notify_json_selftest` (JSON уведомления, действия, экранирование,
+  fallback-иконка, маленький буфер) проходят.
+- **Остаётся live-проверка на консоли:** отображение/звук/действия нативного
+  уведомления, работа `Open Discord` deep link, фактический второй audio-порт,
+  звуки при реальном join/leave/Go Live и поведение upstream-пресетов.
 
 ## 27q: полное закрытие находок независимого аудита (кроме намеренно открытого LAN-доступа)
 
@@ -55,10 +118,10 @@
   (`ShellUI Discord client: ...`) из `5c39872`.
 - Добавлены `DEPENDENCIES.md`, `THIRD_PARTY_LICENSES.txt`, `licenses/GPL-3.0.txt`,
   pinned-версии в `probes/build_dave_test.sh`, упоминание `DAVE_PREFIX`.
-- Полный `git merge origin/main` **не выполнялся**: чтобы не менять локальные
-  пресеты/версию и не создавать конфликтный merge поверх незакоммиченной работы.
-  Функциональные изменения из перечисленных в аудите коммитов портированы; ветка
-  по истории всё ещё отстаёт.
+- Полный `git merge origin/main` в 27q не выполнялся (чтобы не менять локальные
+  пресеты/версию поверх незакоммиченной работы); он **выполнен в 27r** —
+  см. раздел выше и merge-коммит `3b58896`. Пресеты upstream объединены, старые
+  индексы `quality.cfg` мигрируются.
 
 ### F3 — токен-гейт ShellUI
 

@@ -395,6 +395,7 @@ typedef struct Edge264Decoder {
 	// Logging context (unused if disabled)
 	int16_t log_pos; // next writing position in log_buf
 	char log_buf[9537];
+	int quit; // set by edge264_free to wake and stop worker threads
 } Edge264Decoder;
 
 

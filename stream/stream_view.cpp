@@ -1534,6 +1534,15 @@ void stream_view_stop_watch(uint32_t sid) {
     stream_gw_watch_cancel();
 }
 
+int stream_view_get_name(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    out[0] = '\0';
+    pthread_mutex_lock(&g_sv.mtx);
+    snprintf(out, cap, "%s", g_sv.name);
+    pthread_mutex_unlock(&g_sv.mtx);
+    return out[0] ? 0 : -1;
+}
+
 int stream_view_info_json_alloc(char **out) {
     if (!out) return -1;
     *out = NULL;

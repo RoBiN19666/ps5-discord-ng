@@ -26,6 +26,9 @@ int stream_http_stream_muted(void);
 int stream_http_pip_enabled(void);
 int stream_http_pip_full(void);
 
+/* One-shot token for the Watch action of a native PS5 stream notification. */
+int stream_http_notify_token_create(const char *key, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

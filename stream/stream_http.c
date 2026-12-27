@@ -5,6 +5,7 @@
 #include "stream_json_util.h"
 #include "http_guard.h"
 #include "stream_view.h"
+#include "stream_sfx.h"
 #include "stream_log.h"
 #include "update_check.h"
 #include "version.h"
@@ -33,6 +34,9 @@
 #define HTTP_MAX_CLIENTS 64
 static atomic_int g_http_clients;
 
+extern const unsigned char dng_notify_icon[];
+extern const unsigned char dng_notify_icon_end[];
+
 static const char *state_str(stream_state_t s) {
     switch (s) {
         case STREAM_STATE_IDLE:       return "idle";
@@ -48,6 +52,7 @@ static int g_ov_loaded = 0;
 static int g_ov_enabled = 1;
 static int g_ov_show_self = 1;
 static int g_ov_chat = 1;
+static int g_ov_sfx = 1;
 static char g_ov_pos[16] = "topRight";
 static char g_pip_pos[16] = "bottomRight";
 static char g_pip_size[16] = "medium";
@@ -56,6 +61,106 @@ static int g_pip_enabled = 1;
 static int g_stream_volume = 80;
 static int g_stream_muted = 0;
 static pthread_mutex_t g_cfg_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* One-shot Watch tokens for native PS5 stream notifications.  The local
+ * browser is opened by the notification action; this token proves that the
+ * request came from that notification instead of an arbitrary web page. */
+#define NOTIFY_TOKEN_SLOTS 8
+#define NOTIFY_TOKEN_TTL 1800
+struct notify_watch_token {
+    char token[24];
+    char key[192];
+    time_t expires;
+};
+static struct notify_watch_token g_notify_tokens[NOTIFY_TOKEN_SLOTS];
+static pthread_mutex_t g_notify_token_mtx = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_notify_token_nonce;
+
+static void notify_token_random_hex(char out[17]) {
+    unsigned char bytes[8];
+    int ok = 0;
+    FILE *fp = fopen("/dev/urandom", "rb");
+    if (fp) {
+        ok = fread(bytes, 1, sizeof(bytes), fp) == sizeof(bytes);
+        fclose(fp);
+    }
+    if (!ok) {
+        uint64_t x = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^
+                     (++g_notify_token_nonce * 0x9e3779b97f4a7c15ULL);
+        memcpy(bytes, &x, sizeof(bytes));
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        out[i * 2] = hex[bytes[i] >> 4];
+        out[i * 2 + 1] = hex[bytes[i] & 0x0f];
+    }
+    out[16] = '\0';
+}
+
+int stream_http_notify_token_create(const char *key, char *out, size_t cap) {
+    if (!key || !*key || !out || cap < 17) return -1;
+    char tok[17];
+    notify_token_random_hex(tok);
+    time_t now = time(NULL);
+    pthread_mutex_lock(&g_notify_token_mtx);
+    int slot = -1;
+    for (int i = 0; i < NOTIFY_TOKEN_SLOTS; i++) {
+        if (!g_notify_tokens[i].token[0] || g_notify_tokens[i].expires <= now) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = 0;
+    snprintf(g_notify_tokens[slot].token, sizeof(g_notify_tokens[slot].token), "%s", tok);
+    snprintf(g_notify_tokens[slot].key, sizeof(g_notify_tokens[slot].key), "%s", key);
+    g_notify_tokens[slot].expires = now + NOTIFY_TOKEN_TTL;
+    pthread_mutex_unlock(&g_notify_token_mtx);
+    snprintf(out, cap, "%s", tok);
+    return 0;
+}
+
+static int notify_token_take(const char *tok, char *key, size_t cap) {
+    if (!tok || !*tok || !key || cap == 0) return -1;
+    time_t now = time(NULL);
+    int found = -1;
+    pthread_mutex_lock(&g_notify_token_mtx);
+    for (int i = 0; i < NOTIFY_TOKEN_SLOTS; i++) {
+        if (g_notify_tokens[i].token[0] &&
+            strcmp(g_notify_tokens[i].token, tok) == 0 &&
+            g_notify_tokens[i].expires > now) {
+            snprintf(key, cap, "%s", g_notify_tokens[i].key);
+            g_notify_tokens[i].token[0] = '\0';
+            g_notify_tokens[i].key[0] = '\0';
+            found = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_notify_token_mtx);
+    return found;
+}
+
+static void html_escape(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t o = 0;
+    if (in) {
+        for (const unsigned char *p = (const unsigned char *)in; *p && o + 1 < cap; p++) {
+            const char *rep = NULL;
+            if (*p == '&') rep = "&amp;";
+            else if (*p == '<') rep = "&lt;";
+            else if (*p == '>') rep = "&gt;";
+            else if (*p == '"') rep = "&quot;";
+            if (rep) {
+                size_t rl = strlen(rep);
+                if (o + rl >= cap) break;
+                memcpy(out + o, rep, rl);
+                o += rl;
+            } else {
+                out[o++] = (char)*p;
+            }
+        }
+    }
+    out[o] = '\0';
+}
 
 /* Must be called with g_cfg_mtx held. */
 static void ov_load_cfg_locked(void) {
@@ -69,8 +174,9 @@ static void ov_load_cfg_locked(void) {
     char psize[16] = "";
     int pipEn = 1;
     int vol = 80, mute = 0;
-    int n = fscanf(fp, "%d %d %15s %d %15s %15s %d %d %d",
-                   &en, &sl, pos, &ch, ppos, psize, &pipEn, &vol, &mute);
+    int sfx = 1;
+    int n = fscanf(fp, "%d %d %15s %d %15s %15s %d %d %d %d",
+                   &en, &sl, pos, &ch, ppos, psize, &pipEn, &vol, &mute, &sfx);
     if (n >= 2) {
         g_ov_enabled = en ? 1 : 0;
         g_ov_show_self = sl ? 1 : 0;
@@ -91,8 +197,10 @@ static void ov_load_cfg_locked(void) {
         if (n >= 7) g_pip_enabled = pipEn ? 1 : 0;
         if (n >= 8) g_stream_volume = vol < 0 ? 0 : (vol > 100 ? 100 : vol);
         if (n >= 9) g_stream_muted = mute ? 1 : 0;
+        if (n >= 10) g_ov_sfx = sfx ? 1 : 0;
     }
     fclose(fp);
+    stream_sfx_set_enabled(g_ov_sfx);
 }
 
 static void ov_load_cfg(void) {
@@ -105,8 +213,9 @@ static void ov_load_cfg(void) {
 static void ov_save_cfg_locked(void) {
     FILE *fp = fopen("/data/discord-ng/overlay.cfg", "w");
     if (!fp) return;
-    fprintf(fp, "%d %d %s %d %s %s %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
-            g_ov_chat, g_pip_pos, g_pip_size, g_pip_enabled, g_stream_volume, g_stream_muted);
+    fprintf(fp, "%d %d %s %d %s %s %d %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
+            g_ov_chat, g_pip_pos, g_pip_size, g_pip_enabled, g_stream_volume, g_stream_muted,
+            g_ov_sfx);
     fclose(fp);
 }
 
@@ -463,8 +572,75 @@ static void handle_client(int cfd) {
         send_http(cfd, 204, "text/plain", "", 0);
     } else if (strcmp(path, "/api/noop") == 0) {
         send_http(cfd, 200, "application/json", "{}", 2);
+    } else if (strcmp(method, "GET") == 0 && strncmp(path, "/api/notify/watch", 17) == 0 &&
+               (path[17] == '\0' || path[17] == '?')) {
+        char tok[32] = {0}, key[192] = {0};
+        parse_qstr(path, "t", tok, sizeof(tok));
+        if (notify_token_take(tok, key, sizeof(key)) != 0) {
+            static const char expired[] =
+                "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
+                "<title>Watch link expired</title><style>body{margin:0;background:#0b0d10;color:#f2f3f5;"
+                "font:16px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;display:flex;align-items:center;"
+                "justify-content:center;min-height:100vh}.card{max-width:560px;margin:24px;padding:28px;"
+                "background:#1d2126;border:1px solid #2b3138;border-radius:16px}h1{margin:0 0 10px;font-size:22px}"
+                "p{margin:0;color:#a3a7ae}</style><div class=card><h1>This Watch link has expired</h1>"
+                "<p>Start streaming again and use the new notification, or open the stream from Discord Go Live.</p></div>";
+            send_http(cfd, 404, "text/html; charset=utf-8", expired, sizeof(expired) - 1);
+            close(cfd);
+            return;
+        }
+        char name[128] = {0}, ename[512] = {0}, err[256] = {0};
+        stream_gw_get_stream_name(key, name, sizeof(name));
+        if (!name[0]) snprintf(name, sizeof(name), "the stream");
+        html_escape(name, ename, sizeof(ename));
+        uint32_t sid = 0;
+        int rc = stream_view_start_watch(key, 1, &sid, err, sizeof(err));
+        if (rc != 0) {
+            char eerr[512] = {0};
+            html_escape(err[0] ? err : "The stream could not be started.", eerr, sizeof(eerr));
+            char page[4096];
+            snprintf(page, sizeof(page),
+                "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
+                "<title>Discord • stream</title><style>body{margin:0;background:#0b0d10;color:#f2f3f5;"
+                "font:16px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;display:flex;align-items:center;"
+                "justify-content:center;min-height:100vh}.card{max-width:600px;margin:24px;padding:28px;"
+                "background:#1d2126;border:1px solid #2b3138;border-radius:16px}h1{margin:0 0 10px;font-size:23px}"
+                "p{margin:0 0 18px;color:#a3a7ae}.badge{display:inline-block;background:#5865f2;color:#fff;"
+                "padding:3px 9px;border-radius:6px;font-weight:700;font-size:12px;letter-spacing:.04em}</style>"
+                "<div class=card><span class=badge>DISCORD</span><h1>%s</h1><p>%s</p>"
+                "<p>Open Game Base and use the Go Live / Streams menu to try again.</p></div>",
+                ename, eerr);
+            send_http(cfd, 409, "text/html; charset=utf-8", page, strlen(page));
+            close(cfd);
+            return;
+        }
+        slog("[notify] Watch action started stream key=%s sid=%u\n", key, sid);
+        char page[4096];
+        snprintf(page, sizeof(page),
+            "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
+            "<title>Discord • watching</title><style>body{margin:0;background:#0b0d10;color:#f2f3f5;"
+            "font:16px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif;display:flex;align-items:center;"
+            "justify-content:center;min-height:100vh}.card{max-width:600px;margin:24px;padding:28px;"
+            "background:#1d2126;border:1px solid #2b3138;border-radius:16px}h1{margin:0 0 10px;font-size:23px}"
+            "p{margin:0 0 16px;color:#a3a7ae}.badge{display:inline-block;background:#5865f2;color:#fff;"
+            "padding:3px 9px;border-radius:6px;font-weight:700;font-size:12px;letter-spacing:.04em}"
+            "button{border:0;border-radius:10px;background:#5865f2;color:#fff;font:inherit;font-weight:700;"
+            "padding:11px 18px;margin-top:8px}</style>"
+            "<div class=card><span class=badge>DISCORD</span><h1>Watching %s</h1>"
+            "<p>The stream is opening in the PS5 PiP window. Press the PS button to open Game Base; "
+            "the stream stays pinned while you play.</p>"
+            "<button onclick=\"window.close()\">Close</button></div>",
+            ename);
+        send_http(cfd, 200, "text/html; charset=utf-8", page, strlen(page));
+        close(cfd);
+        return;
     } else if (strcmp(path, "/") == 0 || strncmp(path, "/index", 6) == 0) {
         send_http(cfd, 200, "text/html; charset=utf-8", WEB_PANEL_HTML, sizeof(WEB_PANEL_HTML) - 1);
+    } else if (strcmp(path, "/discord.png") == 0) {
+        const unsigned char *icon = dng_notify_icon;
+        size_t ilen = (size_t)(dng_notify_icon_end - dng_notify_icon);
+        if (ilen > 0) send_http(cfd, 200, "image/png", (const char *)icon, ilen);
+        else send_http(cfd, 404, "text/plain", "Not Found", 9);
     } else if (strcmp(path, "/api/log") == 0 || strncmp(path, "/api/log?", 9) == 0) {
         int prev = strstr(path, "prev=1") != NULL;
         const char *lpath = prev ? DNG_LOG_PATH ".prev" : DNG_LOG_PATH;
@@ -567,15 +743,18 @@ static void handle_client(int cfd) {
     } else if (strncmp(path, "/api/pip", 8) == 0 &&
                (path[8] == '\0' || path[8] == '?')) {
         if (qparam_value(path, "meta")) {
-            char meta[128];
+            char meta[1024], name[128], jname[1024];
             int sysui = stream_gw_system_ui_state();
             int seen = stream_gw_system_ui_seen();
+            name[0] = '\0';
+            stream_view_get_name(name, sizeof(name));
+            json_escape(name, jname, sizeof(jname));
             int mlen = snprintf(meta, sizeof(meta),
                                 "{\"seq\":%u,\"system_ui\":%s,\"system_ui_known\":%s,"
-                                "\"system_ui_seen\":%s}",
+                                "\"system_ui_seen\":%s,\"name\":\"%s\"}",
                                 stream_pip_seq(), sysui == 1 ? "true" : "false",
                                 sysui >= 0 ? "true" : "false",
-                                seen ? "true" : "false");
+                                seen ? "true" : "false", jname);
             if (mlen > 0) send_json_snprintf(cfd, 200, meta, sizeof(meta), mlen);
             else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
         } else {
@@ -775,7 +954,7 @@ static void handle_client(int cfd) {
         stream_gw_ack_vc_cmd(seq, ok, err);
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
     } else if (strncmp(path, "/api/overlay", 12) == 0 && (path[12] == '\0' || path[12] == '?')) {
-        int snap_enabled, snap_show_self, snap_chat, snap_pip_enabled;
+        int snap_enabled, snap_show_self, snap_chat, snap_sfx, snap_pip_enabled;
         int snap_volume, snap_muted;
         char snap_pos[16], snap_pip_pos[16], snap_pip_size[16];
         pthread_mutex_lock(&g_cfg_mtx);
@@ -784,6 +963,10 @@ static void handle_client(int cfd) {
             if (qparam_value(path, "enabled")) g_ov_enabled = parse_qparam(path, "enabled", 1) ? 1 : 0;
             if (qparam_value(path, "self"))    g_ov_show_self = parse_qparam(path, "self", 1) ? 1 : 0;
             if (qparam_value(path, "chat"))    g_ov_chat = parse_qparam(path, "chat", 1) ? 1 : 0;
+            if (qparam_value(path, "sfx")) {
+                g_ov_sfx = parse_qparam(path, "sfx", 1) ? 1 : 0;
+                stream_sfx_set_enabled(g_ov_sfx);
+            }
             char pbuf[24] = {0};
             parse_qstr(path, "pos", pbuf, sizeof(pbuf));
             if (pbuf[0]) {
@@ -820,6 +1003,7 @@ static void handle_client(int cfd) {
         snap_enabled = g_ov_enabled;
         snap_show_self = g_ov_show_self;
         snap_chat = g_ov_chat;
+        snap_sfx = g_ov_sfx;
         snap_pip_enabled = g_pip_enabled;
         snap_volume = g_stream_volume;
         snap_muted = g_stream_muted;
@@ -841,6 +1025,7 @@ static void handle_client(int cfd) {
         char resp[4096];
         int rlen = snprintf(resp, sizeof(resp),
             "{\"supported\":%s,\"enabled\":%s,\"pos\":\"%s\",\"show_self\":%s,\"chat_toasts\":%s,"
+            "\"sfx\":%s,"
             "\"in_game\":%s,\"idle_opacity\":0.45,\"other_idle_opacity\":0.58,\"talk_opacity\":0.95,"
             "\"stream_state\":\"%s\",\"stream_paused\":%s,\"viewer_count\":%u,\"messages\":%s,\"live\":%s,"
             "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\","
@@ -850,6 +1035,7 @@ static void handle_client(int cfd) {
             ov_sup ? "true" : "false",
             snap_enabled ? "true" : "false", snap_pos,
             snap_show_self ? "true" : "false", snap_chat ? "true" : "false",
+            snap_sfx ? "true" : "false",
             in_game ? "true" : "false",
             state_str(st.state), st.paused ? "true" : "false", st.viewer_count, msgs, live_json,
             stream_pip_is_fresh() ? "true" : "false", snap_pip_enabled ? "true" : "false",

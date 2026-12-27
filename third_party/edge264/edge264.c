@@ -253,8 +253,13 @@ Edge264Decoder *edge264_alloc(int n_threads, Edge264LogCb log_cb, void *log_arg,
 					if (i == n_threads) {
 						return dec;
 					}
-					while (i-- > 0)
-						pthread_cancel(dec->threads[i]);
+					int created = i;
+					pthread_mutex_lock(&dec->lock);
+					dec->quit = 1;
+					pthread_cond_broadcast(&dec->task_ready);
+					pthread_mutex_unlock(&dec->lock);
+					for (int j = 0; j < created; j++)
+						pthread_join(dec->threads[j], NULL);
 					pthread_cond_destroy(&dec->task_complete);
 				}
 				pthread_cond_destroy(&dec->task_progress);
@@ -287,8 +292,15 @@ void edge264_free(Edge264Decoder **pdec) {
 	if (pdec != NULL && (dec = *pdec) != NULL) {
 		*pdec = NULL;
 		if (dec->n_threads) {
+			/* Wake idle workers and join them before destroying the locks.
+			 * Cancellation is asynchronous and can leave a worker holding
+			 * dec->lock while the decoder is freed. */
+			pthread_mutex_lock(&dec->lock);
+			dec->quit = 1;
+			pthread_cond_broadcast(&dec->task_ready);
+			pthread_mutex_unlock(&dec->lock);
 			for (int i = 0; i < dec->n_threads; i++)
-				pthread_cancel(dec->threads[i]);
+				pthread_join(dec->threads[i], NULL);
 			pthread_mutex_destroy(&dec->lock);
 			pthread_cond_destroy(&dec->task_ready);
 			pthread_cond_destroy(&dec->task_progress);

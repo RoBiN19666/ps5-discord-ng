@@ -452,6 +452,17 @@ struct Au {
     int w, h;
 };
 
+/* Edge264 scans with 16-byte vector loads, including before the first byte
+ * and after the last.  Keep 16 bytes of padding on both sides of every AU
+ * and NAL buffer; the H.264 data itself starts at +kAuPad. */
+constexpr size_t kAuPad = 16;
+static const uint8_t *au_payload(const Au &a) {
+    return a.data.size() >= 2 * kAuPad ? a.data.data() + kAuPad : nullptr;
+}
+static size_t au_payload_len(const Au &a) {
+    return a.data.size() >= 2 * kAuPad ? a.data.size() - 2 * kAuPad : 0;
+}
+
 std::deque<Au> g_aus;
 pthread_mutex_t g_video_mtx = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_video_cv = PTHREAD_COND_INITIALIZER;
@@ -566,12 +577,16 @@ void sw_drain_frames(void) {
 
 void sw_decode_nal(const uint8_t *nal, size_t len, int type) {
     if (!g_swdec || !nal || !len) return;
-    uint8_t *nb = (uint8_t *)malloc(len + 4);
-    if (!nb) {
+    size_t total = kAuPad + len + 4 + kAuPad;
+    uint8_t *base = (uint8_t *)malloc(total);
+    if (!base) {
         slog("[native] edge264 NAL allocation failed (%zu bytes)\n", len);
         need_keyframe();
         return;
     }
+    uint8_t *nb = base + kAuPad;
+    memset(base, 0, kAuPad);
+    memset(nb + len + 4, 0, kAuPad);
     memcpy(nb, nal, len);
     static const uint8_t sc[4] = {0, 0, 0, 1};
     memcpy(nb + len, sc, 4);
@@ -580,13 +595,13 @@ void sw_decode_nal(const uint8_t *nal, size_t len, int type) {
     int tries = 0;
     for (;;) {
         res = edge264_decode_NAL(g_swdec, nb, nb + len + 4, 0,
-                                 sw_nal_free, nb, NULL);
+                                 sw_nal_free, base, NULL);
         if (res != ENOBUFS) break;
         sw_drain_frames();
         if (++tries > 64) {
             slog("[native] edge264 stalled on NAL type %d (%zu bytes)\n",
                  type, len);
-            free(nb);
+            free(base);
             need_keyframe();
             return;
         }
@@ -595,7 +610,7 @@ void sw_decode_nal(const uint8_t *nal, size_t len, int type) {
         /* ret=0/ENOTSUP/EBADMSG with a slice NAL hands the buffer to a worker
          * thread; the callback frees it when parsing completes.  Other return
          * paths never call the callback. */
-        if (res != ENOTSUP && res != EBADMSG) free(nb);
+        if (res != ENOTSUP && res != EBADMSG) free(base);
         static int errs;
         if (errs++ < 10) {
             slog("[native] edge264 NAL type %d (%zu bytes) -> %d\n",
@@ -611,13 +626,15 @@ void sw_decode_access_unit(const Au &item) {
     if (!g_swdec) return;
     if (!g_sw_au_logged++) {
         slog("[native] edge264 input %dx%d idr=%d (%zu bytes)\n",
-             item.w, item.h, item.idr, item.data.size());
+             item.w, item.h, item.idr, au_payload_len(item));
     }
     /* IDR access units already reset the H.264 reference state.  Do not call
      * edge264_flush() here: slice parsing is asynchronous, and flush is only
      * safe once no worker task still references the input NAL. */
-    const uint8_t *p = item.data.data();
-    const uint8_t *end = p + item.data.size();
+    const uint8_t *p = au_payload(item);
+    size_t payload_len = au_payload_len(item);
+    if (!p || !payload_len) return;
+    const uint8_t *end = p + payload_len;
     const uint8_t *sc = edge264_find_start_code(p, end, 0);
     while (sc < end) {
         const uint8_t *nal = sc + 3 + (sc[2] == 0);
@@ -705,16 +722,18 @@ void *video_thread(void *) {
             no_decoder_logged = 0;
         }
         unsigned slot = g_dec.au_next++ % kAuSlots;
-        if (item.data.size() > kAuMax) {
+        const uint8_t *payload = au_payload(item);
+        size_t payload_len = au_payload_len(item);
+        if (!payload || !payload_len || payload_len > kAuMax) {
             need_keyframe();
             continue;
         }
-        memcpy(g_dec.au[slot].addr, item.data.data(), item.data.size());
+        memcpy(g_dec.au[slot].addr, payload, payload_len);
         VdecInput in;
         memset(&in, 0, sizeof(in));
         in.this_size = sizeof(in);
         in.au_data = g_dec.au[slot].addr;
-        in.au_size = item.data.size();
+        in.au_size = payload_len;
         in.pts_data = item.pts;
         in.dts_data = ~0ull;
         VdecFrameBuffer fb;
@@ -729,7 +748,7 @@ void *video_thread(void *) {
         int rc = g_decode(g_dec.dec, &in, &fb, &out);
         if (fb.is_accepted) g_dec.held[fidx] = true;
         if (rc != 0) {
-            if (errors_in_row++ < 3) slog("[native] H.264 decode %#x (%zu bytes)\n", rc, item.data.size());
+            if (errors_in_row++ < 3) slog("[native] H.264 decode %#x (%zu bytes)\n", rc, payload_len);
             need_keyframe();
             if (errors_in_row >= 5) {
                 slog("[native] reopening H.264 decoder after errors\n");
@@ -1097,7 +1116,8 @@ void stream_native_video_feed(const uint8_t *au, size_t au_len,
     item.w = disp_w;
     item.h = disp_h;
     try {
-        item.data.reserve(au_len + extra);
+        item.data.reserve(kAuPad + au_len + extra + kAuPad);
+        item.data.insert(item.data.end(), kAuPad, 0);
         if (idr && sps && sps_len) {
             item.data.insert(item.data.end(), sc, sc + 4);
             item.data.insert(item.data.end(), sps, sps + sps_len);
@@ -1107,6 +1127,7 @@ void stream_native_video_feed(const uint8_t *au, size_t au_len,
             item.data.insert(item.data.end(), pps, pps + pps_len);
         }
         item.data.insert(item.data.end(), au, au + au_len);
+        item.data.insert(item.data.end(), kAuPad, 0);
         if (idr) {
             g_wait_key = false;
             g_need_key.store(0);

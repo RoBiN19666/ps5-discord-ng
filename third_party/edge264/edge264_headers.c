@@ -420,8 +420,12 @@ void *ADD_VARIANT(worker_loop)(Edge264Decoder *dec) {
 	if (c.n_threads)
 		pthread_mutex_lock(&dec->lock);
 	while (1) {
-		while (c.n_threads && !dec->ready_tasks)
+		while (c.n_threads && !dec->ready_tasks && !dec->quit)
 			pthread_cond_wait(&dec->task_ready, &dec->lock);
+		if (c.n_threads && dec->quit) {
+			pthread_mutex_unlock(&dec->lock);
+			return NULL;
+		}
 		int task_id = __builtin_ctz(dec->ready_tasks); // FIXME arbitrary selection for now
 		int currPic = dec->taskPics[task_id];
 		dec->pending_tasks &= ~(1 << task_id);

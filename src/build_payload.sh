@@ -52,6 +52,37 @@ OBJS+=("$BUILD/stream_view.o")
 "$CXX" $CXXFLAGS -c "$STREAM/stream_native.cpp" -o "$BUILD/stream_native.o"
 OBJS+=("$BUILD/stream_native.o")
 
+"$CXX" $CXXFLAGS -c "$STREAM/stream_sfx.cpp" -o "$BUILD/stream_sfx.o"
+OBJS+=("$BUILD/stream_sfx.o")
+
+"$CXX" $CXXFLAGS -c "$STREAM/stream_notify.cpp" -o "$BUILD/stream_notify.o"
+OBJS+=("$BUILD/stream_notify.o")
+
+"$CXX" $CXXFLAGS -c "$STREAM/stream_notify_json.cpp" -o "$BUILD/stream_notify_json.o"
+OBJS+=("$BUILD/stream_notify_json.o")
+
+# Discord-style interface cues and the notification icon are embedded as raw
+# assets so playback and notifications work without reading the flash FS.
+ASSETS_ASM="$BUILD/dng_assets.S"
+{
+    echo '    .section .rodata'
+    echo '    .balign 4'
+    for n in user_join user_leave stream_started stream_ended; do
+        echo "    .global dng_sfx_${n}"
+        echo "dng_sfx_${n}:"
+        echo "    .incbin \"$STREAM/sounds/${n}.pcm\""
+        echo "    .global dng_sfx_${n}_end"
+        echo "dng_sfx_${n}_end:"
+    done
+    echo '    .global dng_notify_icon'
+    echo 'dng_notify_icon:'
+    echo "    .incbin \"$STREAM/sounds/discord_notify.png\""
+    echo '    .global dng_notify_icon_end'
+    echo 'dng_notify_icon_end:'
+} > "$ASSETS_ASM"
+"$CC" -c "$ASSETS_ASM" -o "$BUILD/dng_assets.o"
+OBJS+=("$BUILD/dng_assets.o")
+
 # Route every SDK kernel read/write entry point through kmem_lock.c (see kmem_lock.h).
 KMEM_WRAP=""
 for s in mdbg_copyout kernel_proc_copyin kernel_get_vmem_protection kernel_set_vmem_protection \
@@ -71,7 +102,7 @@ done
     "$PREFIX/lib/libssl.a" \
     "$PREFIX/lib/libcrypto.a" \
     -lpthread -lkernel_sys \
-    -lSceAudioOut -lSceSysmodule \
+    -lSceAudioOut -lSceSysmodule -lSceNotification \
     -o "$OUT/ps5-discord-ng.elf"
 
 strip --strip-debug "$OUT/ps5-discord-ng.elf"
