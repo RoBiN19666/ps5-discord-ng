@@ -25,8 +25,17 @@
   с ограничением 100–200.
 
 Сборка 28d: `OK -> out/ps5-discord-ng.elf (8399320 bytes)`, версия
-`26.12.28d`; `check_js` и `notify_json_selftest` прошли. Live-проверка
-нового fit/zoom ещё не делалась.
+`26.12.28d`; `check_js` и `notify_json_selftest` прошли.
+
+Live-проверка 28d:
+
+- 28d загружен, автоперезапуск ShellUI установил новый prelude
+  (`SceShellUI reloaded (new pid=171)`, `Reinstalled into SceShellUI pid 171`).
+- После прогрева стрим 1152×720 пошёл в Full Screen, `/api/pip?meta` вернул
+  `1152×720`, `pip_active=true`, `native_pip=true`; ShellUI стабилен.
+- `/api/overlay?pip_zoom=125` вернул `pip_zoom=125`, значение записалось
+  в `overlay.cfg` (последнее поле), затем восстановлено на `100`.
+  Визуальная проверка fit-полос и zoom — за пользователем.
 
 ## 28c: Full Screen, мигание PiP и кнопки в уведомлении стрима
 
