@@ -582,7 +582,7 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
    использоваться будет только браузерный просмотр (и JPEG-релей PiP), включая
    программный Edge264.
 8. Защита `native_watch.pending`/`disable_native_watch` относится к
-   аппаратному AGC/VideoDec2. На консоли с direct memory 0 в 27j этот путь
+   аппаратному AGC/VideoDec2. На консоли с direct memory 0 в 27l этот путь
    вообще не вызывается, поэтому программный декодер не должен блокироваться
    старым guard-файлом: stale `native_watch.pending` при выборе Edge264
    удаляется. Явный `disable_native_watch` по-прежнему отключает и софт, и
@@ -597,6 +597,9 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
     `[rtp] IP discovery socket error ...`. Если одновременно Discord-демон
     пишет `Reconnection started`/`Transport failed to send packet`, проблема
     скорее в UDP/NAT/сети, а не в протоколе watch.
+11. Если на PS5 появился kernel panic: сфотографировать код/экран, указать,
+    после чего он возник и повторяется ли он без payload и без native watch.
+    Пользовательский `discord-ng.log` системный panic не содержит.
 
 ## Изменённые файлы
 
