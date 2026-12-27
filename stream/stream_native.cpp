@@ -463,6 +463,8 @@ std::atomic<int> g_video_unavailable{0};
 bool g_active = false;
 Edge264Decoder *g_swdec = nullptr;
 bool g_sw_video = false;
+int g_sw_au_logged = 0;
+int g_sw_luma_debug = 0;
 std::vector<uint8_t> g_sps, g_pps;
 
 uint64_t now_ms() {
@@ -531,8 +533,7 @@ void sw_drain_frames(void) {
         if (!fr.samples[0] || !fr.samples[1] || !fr.samples[2] ||
             fr.width_Y <= 0 || fr.height_Y <= 0 ||
             fr.stride_Y <= 0 || fr.stride_C <= 0) continue;
-        static int luma_debug;
-        if (luma_debug < 3) {
+        if (g_sw_luma_debug < 3) {
             int sum = 0, count = 0;
             for (int yy = 0; yy < fr.height_Y; yy += 16) {
                 const uint8_t *row = fr.samples[0] + (size_t)yy * (size_t)fr.stride_Y;
@@ -541,9 +542,9 @@ void sw_drain_frames(void) {
                     count++;
                 }
             }
-            slog("[native] edge264 frame %d: %dx%d yavg=%d\n", luma_debug + 1,
+            slog("[native] edge264 frame %d: %dx%d yavg=%d\n", g_sw_luma_debug + 1,
                  fr.width_Y, fr.height_Y, count ? sum / count : 0);
-            luma_debug++;
+            g_sw_luma_debug++;
         }
         int full_pip = stream_http_pip_full();
         int dst_w = full_pip ? 1280 : 640;
@@ -607,6 +608,10 @@ void sw_decode_nal(const uint8_t *nal, size_t len, int type) {
 
 void sw_decode_access_unit(const Au &item) {
     if (!g_swdec) return;
+    if (!g_sw_au_logged++) {
+        slog("[native] edge264 input %dx%d idr=%d (%zu bytes)\n",
+             item.w, item.h, item.idr, item.data.size());
+    }
     /* IDR access units already reset the H.264 reference state.  Do not call
      * edge264_flush() here: slice parsing is asynchronous, and flush is only
      * safe once no worker task still references the input NAL. */
@@ -627,12 +632,12 @@ void sw_decode_access_unit(const Au &item) {
 
 bool open_sw_decoder(void) {
     if (g_swdec) return true;
-    g_swdec = edge264_alloc(2, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+    g_swdec = edge264_alloc(4, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
     if (!g_swdec) {
         slog("[native] edge264 allocation failed\n");
         return false;
     }
-    slog("[native] software H.264 decoder ready (edge264, 2 threads)\n");
+    slog("[native] software H.264 decoder ready (edge264, 4 threads)\n");
     return true;
 }
 
@@ -996,6 +1001,8 @@ int stream_native_available(void) {
 int stream_native_begin(int native_audio) {
     stream_native_end();
     g_active = true;
+    g_sw_au_logged = 0;
+    g_sw_luma_debug = 0;
     g_video_stop.store(0);
     g_need_key.store(0);
     g_video_unavailable.store(0);

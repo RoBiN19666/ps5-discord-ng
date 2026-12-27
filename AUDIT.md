@@ -1,10 +1,43 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
 Дата: 27.12.2026  
-База: `90978b2` + незакоммиченные изменения; версия `26.12.27h`.
+База: `90978b2` + незакоммиченные изменения; версия `26.12.27i`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 27i: разбор лога 27g
+
+Лог `discord-ng (15).log` снят с **26.12.27g (49ffd8a)**. Он подтверждает две вещи:
+
+- чёрный PiP не был проблемой Edge264: в 27g декодер выбирался
+  (`[native] software H.264 decoder (edge264) selected`), а в 1218.431 и
+  1265.904 появлялись строки `[native] PS5 decoder is feeding the PiP`
+  (23226 и 14877 байт). Значит, JPEG-кадры на сервере были; чёрный прямоугольник
+  давал 404 на `/api/pip.jpg?seq=...` из 27h;
+- начиная с 1299.724 в третьей сессии пошли **136 строк**
+  `[native] H.264 queue overflow; waiting for keyframe` (до 1491), при этом
+  нативного `PS5 decoder is feeding the PiP` в этой сессии нет. В 1327 кадры
+  в PiP уже шли от браузерного релея (seq=259). Это отдельная проблема:
+  Edge264 с 2 потоками либо не успевает за качеством потока, либо зависает на
+  нём. По одному логу это не различить.
+
+В 27i:
+
+- Edge264 переведён с 2 на 4 потока; на хосте многопоточный многогоризонтальный
+  тест даёт заметный прирост (2 потока 330 fps, 4 потока 509 fps на
+  1080p60 High с 4 slices);
+- добавлен лог первого AU сессии (`edge264 input WxH idr=...`) и первых трёх
+  кадров для каждой сессии; по новому логу будет видно разрешение потока и то,
+  успевает ли декодер;
+- версия — `26.12.27i`.
+
+Проверено: сборка `OK -> out/ps5-discord-ng.elf (7243696 bytes)` в
+`out/build-27i.log`; host-тест Edge264 с 4 потоками, реальной JPEG-конвертацией
+и flush на 1080p60 High/4-slice завершается без ошибок.
+
+Если после 27i снова будут queue overflow без нативных кадров, следующий шаг —
+не просто ещё потоки, а watchdog/сброс зависшего Edge264 или замена софт-декодера.
 
 ## 27h: причина чёрного PiP, полный экран и live-склейка в вебе
 
@@ -343,13 +376,13 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
 ## Что проверить на консоли
 
 1. **Полностью перезагрузить PS5** (не только «Reload PS5 UI»): cave имеет новый layout `DSCNGDD2`. Если в логе есть `previous payload layout — full reboot required`, значит старый cave ещё жив и нужна перезагрузка.
-2. Запустить именно новый ELF версии **26.12.27h**, дождаться `READY`/`Go Live gateway READY`, войти в голосовой канал Game Base.
+2. Запустить именно новый ELF версии **26.12.27i**, дождаться `READY`/`Go Live gateway READY`, войти в голосовой канал Game Base.
    На консоли с direct memory 0 в начале лога должны быть строки
    `[native] direct memory pool=0 KiB` и
    `[native] software H.264 decoder (edge264) selected; module207=...`.
    Строк `initializing AGC before VideoDec2`/`videodec compute memory query`
    быть не должно. При старте watch ожидается
-   `[native] software H.264 decoder ready (edge264, 2 threads)`.
+   `[native] software H.264 decoder ready (edge264, 4 threads)`.
    Если в логе `[native] ... native watch disabled`, нативный путь отключён
    (например, файлом `disable_native_watch`) и остаётся только браузер.
 3. Сначала проверить нативный путь: Game Base → Discord → **Go Live & Streams**
@@ -370,14 +403,16 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
    - `[gw] STREAM_CREATE ...`
    - `[watch] OP12 video_ssrc=...`
    - `[dave] ...`
-   - `[native] software H.264 decoder ready (edge264, 2 threads)` (27h на
+   - `[native] software H.264 decoder ready (edge264, 4 threads)` (27i на
      консоли с direct memory 0; на аппаратном пути — логи AGC/VideoDec2)
+   - `[native] edge264 input WxH idr=...` (разрешение первого AU сессии)
    - `[native] PS5 decoder is feeding the PiP ...`
    - `[pip] serving first JPEG over HTTP ...`
    - `[native] edge264 frame 1/2/3: ... yavg=...` (yavg около 16 — почти
      чёрный кадр; нормальное видео обычно заметно выше)
+   - отсутствие/наличие `[native] H.264 queue overflow; waiting for keyframe`
    При ошибке — последнюю строку `[watch] ...` и `[gw] STREAM_DELETE ...` из лога.
-5. Если чёрное видео осталось, в первую очередь смотреть, есть ли `OP12 video_ssrc` и `DAVE group`, и какие `SESSION_DESCRIPTION`/`STREAM_DELETE` пришли от Discord. Для 27h отдельно проверить `[pip] serving first JPEG over HTTP` и `[native] edge264 frame ... yavg`; если HTTP-запросов картинки нет — проблема в RN Image/оверлее, если yavg низкий — в декодировании кадра.
+5. Если чёрное видео осталось, в первую очередь смотреть, есть ли `OP12 video_ssrc` и `DAVE group`, и какие `SESSION_DESCRIPTION`/`STREAM_DELETE` пришли от Discord. Для 27i отдельно проверить `[pip] serving first JPEG over HTTP`, `[native] edge264 frame ... yavg` и `[native] H.264 queue overflow`; если HTTP-запросов картинки нет — проблема в RN Image/оверлее, если yavg низкий — в декодировании кадра, если идут queue overflow без `PS5 decoder is feeding` — декодер не успевает или завис.
 6. Если новый билд снова уронит панель, в конце лога искать `FATAL SIGNAL: SIGSEGV/SIGABRT/...`. Если такой строки нет, пришлите последние 30 строк лога и время, когда перестала отвечать панель.
 7. Если хочется гарантированно исключить нативный декодер: создать пустой файл
    `/data/discord-ng/disable_native_watch` и перезапустить payload. Тогда
