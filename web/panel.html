@@ -265,6 +265,17 @@ footer a:hover,.link:hover{color:var(--text)}
         </select>
       </div>
       <div class="field">
+        <label class="lbl" for="pipZoom">Full screen zoom <span style="font-weight:400;color:var(--muted)">· 100% = fit, edges uncropped</span></label>
+        <select id="pipZoom">
+          <option value="100" selected>100% · Fit (black bars)</option>
+          <option value="110">110%</option>
+          <option value="125">125%</option>
+          <option value="150">150%</option>
+          <option value="175">175%</option>
+          <option value="200">200%</option>
+        </select>
+      </div>
+      <div class="field">
         <label class="lbl" for="streamVol">Stream volume <span id="streamVolVal">80%</span></label>
         <input type="range" id="streamVol" min="0" max="100" step="1" value="80">
       </div>
@@ -586,6 +597,7 @@ async function loadOverlay() {
     if (o.pos) setCorner(o.pos);
     if (o.pip_pos) setPipCorner(o.pip_pos);
     $('pipSize').value = o.pip_size || 'medium';
+    $('pipZoom').value = String(o.pip_zoom || 100);
     const vol = (typeof o.volume === 'number') ? o.volume : 80;
     $('streamVol').value = vol;
     $('streamVolVal').textContent = vol + '%';
@@ -609,6 +621,7 @@ function saveOverlay() {
        '&sfx=' + ($('ovSfx').checked ? 1 : 0) +
        '&pip_enabled=' + ($('ovPip').checked ? 1 : 0) +
        '&pip_pos=' + encodeURIComponent(pipPos) + '&pip_size=' + encodeURIComponent($('pipSize').value) +
+       '&pip_zoom=' + encodeURIComponent($('pipZoom').value) +
        '&volume=' + encodeURIComponent($('streamVol').value) +
        '&muted=' + ($('streamMuted').checked ? 1 : 0));
 }
@@ -674,6 +687,7 @@ for (const id of ['ovEn', 'ovSelf', 'ovChat', 'ovSfx', 'ovPip']) $(id).onchange 
 for (const c of document.querySelectorAll('#corners .corner')) c.onclick = () => { setCorner(c.dataset.pos); saveOverlay(); };
 for (const c of document.querySelectorAll('#pipCorners .corner')) c.onclick = () => { setPipCorner(c.dataset.pos); saveOverlay(); };
 $('pipSize').onchange = saveOverlay;
+$('pipZoom').onchange = saveOverlay;
 $('streamVol').oninput = () => { $('streamVolVal').textContent = $('streamVol').value + '%'; };
 $('streamVol').onchange = saveOverlay;
 $('streamMuted').onchange = saveOverlay;

@@ -56,6 +56,7 @@ static int g_ov_sfx = 1;
 static char g_ov_pos[16] = "topRight";
 static char g_pip_pos[16] = "bottomRight";
 static char g_pip_size[16] = "medium";
+static int g_pip_zoom = 100;
 static volatile int g_pip_full = 0;
 static int g_pip_enabled = 1;
 static int g_stream_volume = 80;
@@ -175,8 +176,9 @@ static void ov_load_cfg_locked(void) {
     int pipEn = 1;
     int vol = 80, mute = 0;
     int sfx = 1;
-    int n = fscanf(fp, "%d %d %15s %d %15s %15s %d %d %d %d",
-                   &en, &sl, pos, &ch, ppos, psize, &pipEn, &vol, &mute, &sfx);
+    int zoom = 100;
+    int n = fscanf(fp, "%d %d %15s %d %15s %15s %d %d %d %d %d",
+                   &en, &sl, pos, &ch, ppos, psize, &pipEn, &vol, &mute, &sfx, &zoom);
     if (n >= 2) {
         g_ov_enabled = en ? 1 : 0;
         g_ov_show_self = sl ? 1 : 0;
@@ -198,6 +200,7 @@ static void ov_load_cfg_locked(void) {
         if (n >= 8) g_stream_volume = vol < 0 ? 0 : (vol > 100 ? 100 : vol);
         if (n >= 9) g_stream_muted = mute ? 1 : 0;
         if (n >= 10) g_ov_sfx = sfx ? 1 : 0;
+        if (n >= 11) g_pip_zoom = zoom < 100 ? 100 : (zoom > 200 ? 200 : zoom);
     }
     fclose(fp);
     stream_sfx_set_enabled(g_ov_sfx);
@@ -213,9 +216,9 @@ static void ov_load_cfg(void) {
 static void ov_save_cfg_locked(void) {
     FILE *fp = fopen("/data/discord-ng/overlay.cfg", "w");
     if (!fp) return;
-    fprintf(fp, "%d %d %s %d %s %s %d %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
+    fprintf(fp, "%d %d %s %d %s %s %d %d %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
             g_ov_chat, g_pip_pos, g_pip_size, g_pip_enabled, g_stream_volume, g_stream_muted,
-            g_ov_sfx);
+            g_ov_sfx, g_pip_zoom);
     fclose(fp);
 }
 
@@ -1017,7 +1020,7 @@ static void handle_client(int cfd) {
         }
     } else if (strncmp(path, "/api/overlay", 12) == 0 && (path[12] == '\0' || path[12] == '?')) {
         int snap_enabled, snap_show_self, snap_chat, snap_sfx, snap_pip_enabled;
-        int snap_volume, snap_muted;
+        int snap_volume, snap_muted, snap_pip_zoom;
         char snap_pos[16], snap_pip_pos[16], snap_pip_size[16];
         pthread_mutex_lock(&g_cfg_mtx);
         ov_load_cfg_locked();
@@ -1053,6 +1056,10 @@ static void handle_client(int cfd) {
             if (qparam_value(path, "pip_enabled")) {
                 g_pip_enabled = parse_qparam(path, "pip_enabled", 1) ? 1 : 0;
             }
+            if (qparam_value(path, "pip_zoom")) {
+                uint32_t v = parse_qparam(path, "pip_zoom", 100);
+                g_pip_zoom = v < 100 ? 100 : (v > 200 ? 200 : (int)v);
+            }
             if (qparam_value(path, "volume")) {
                 uint32_t v = parse_qparam(path, "volume", 80);
                 g_stream_volume = v > 100 ? 100 : (int)v;
@@ -1069,6 +1076,7 @@ static void handle_client(int cfd) {
         snap_pip_enabled = g_pip_enabled;
         snap_volume = g_stream_volume;
         snap_muted = g_stream_muted;
+        snap_pip_zoom = g_pip_zoom;
         snprintf(snap_pos, sizeof(snap_pos), "%s", g_ov_pos);
         snprintf(snap_pip_pos, sizeof(snap_pip_pos), "%s", g_pip_pos);
         snprintf(snap_pip_size, sizeof(snap_pip_size), "%s", g_pip_size);
@@ -1090,7 +1098,7 @@ static void handle_client(int cfd) {
             "\"sfx\":%s,"
             "\"in_game\":%s,\"idle_opacity\":0.45,\"other_idle_opacity\":0.58,\"talk_opacity\":0.95,"
             "\"stream_state\":\"%s\",\"stream_paused\":%s,\"viewer_count\":%u,\"messages\":%s,\"live\":%s,"
-            "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\","
+            "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\",\"pip_zoom\":%d,"
             "\"volume\":%d,\"muted\":%s,\"native_available\":%s,\"native_pip\":%s,"
             "\"native_audio\":%s,\"focus_seq\":%u,\"focus_app\":%u,\"game_app\":%u,"
             "\"system_ui\":%s,\"system_ui_known\":%s,\"system_ui_seen\":%s}",
@@ -1101,7 +1109,7 @@ static void handle_client(int cfd) {
             in_game ? "true" : "false",
             state_str(st.state), st.paused ? "true" : "false", st.viewer_count, msgs, live_json,
             stream_pip_is_fresh() ? "true" : "false", snap_pip_enabled ? "true" : "false",
-            snap_pip_pos, snap_pip_size, snap_volume, snap_muted ? "true" : "false",
+            snap_pip_pos, snap_pip_size, snap_pip_zoom, snap_volume, snap_muted ? "true" : "false",
             stream_native_available() ? "true" : "false",
             stream_pip_native_active() ? "true" : "false",
             stream_native_audio_active() ? "true" : "false",
