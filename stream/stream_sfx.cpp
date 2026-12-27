@@ -16,6 +16,7 @@ int sceAudioOutInit(void);
 int sceAudioOutOpen(int32_t user, int32_t type, int32_t index, uint32_t len,
                     uint32_t freq, uint32_t param);
 int sceAudioOutSetVolume(int32_t handle, uint32_t flag, const int32_t *volumes);
+int sceAudioOutGetPortState(int32_t handle, void *state);
 int sceAudioOutOutput(int32_t handle, const void *buffer);
 int sceAudioOutClose(int32_t handle);
 
@@ -114,6 +115,19 @@ void *sfx_thread(void *) {
             int vrc = sceAudioOutSetVolume(port, 0x3, volumes);
             if (vrc < 0 && !open_logged)
                 slog("[sfx] interface volume set failed: %#x\n", vrc);
+            struct port_state {
+                uint16_t output;
+                uint8_t channel;
+                uint8_t reserved;
+                int16_t volume;
+                uint16_t reroutes;
+                uint64_t flags;
+                uint64_t unused[2];
+            } ps = {};
+            if (sceAudioOutGetPortState(port, &ps) == 0 && !open_logged)
+                slog("[sfx] interface route output=%#x channel=%u volume=%d reroutes=%u\n",
+                     (unsigned)ps.output, (unsigned)ps.channel,
+                     (int)ps.volume, (unsigned)ps.reroutes);
             if (!open_logged) slog("[sfx] interface audio port %d ready\n", port);
             open_logged = true;
         }
