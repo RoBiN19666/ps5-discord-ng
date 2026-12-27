@@ -858,12 +858,19 @@ static void watch_thread_main(void) {
          * may never reach the main gateway.  Do not leave a black PiP and an
          * active watch behind: close the watch after 5 s without video packets
          * (and also after 5 s without a complete access unit). */
-        if (live_since && v->last_pkt_ms && t - v->last_pkt_ms >= 5000) {
+        /* last_pkt_ms/last_frame_ms can be updated while draining RTP after
+         * the loop timestamp t was captured.  Compare against a fresh clock
+         * and guard the subtraction: unsigned wrap would otherwise look like
+         * an arbitrarily long gap and close a healthy watch immediately. */
+        uint64_t now_video = now_ms();
+        if (live_since && v->last_pkt_ms && now_video > v->last_pkt_ms &&
+            now_video - v->last_pkt_ms >= 5000) {
             failed = 1;
             snprintf(errmsg, sizeof(errmsg), "Stream video stopped");
             break;
         }
-        if (live_since && v->last_frame_ms && t - v->last_frame_ms >= 5000) {
+        if (live_since && v->last_frame_ms && now_video > v->last_frame_ms &&
+            now_video - v->last_frame_ms >= 5000) {
             failed = 1;
             snprintf(errmsg, sizeof(errmsg), "Stream video stopped");
             break;
