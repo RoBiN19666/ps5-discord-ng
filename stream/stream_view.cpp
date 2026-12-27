@@ -856,14 +856,14 @@ static void watch_thread_main(void) {
         /* A friend can stop Go Live while the RTC voice session stays open.
          * In that case the SFU can simply stop sending video and a STREAM_DELETE
          * may never reach the main gateway.  Do not leave a black PiP and an
-         * active watch behind: close the watch after 10 s without video packets
-         * (and also after 10 s without a complete access unit). */
-        if (live_since && v->last_pkt_ms && t - v->last_pkt_ms >= 10000) {
+         * active watch behind: close the watch after 5 s without video packets
+         * (and also after 5 s without a complete access unit). */
+        if (live_since && v->last_pkt_ms && t - v->last_pkt_ms >= 5000) {
             failed = 1;
             snprintf(errmsg, sizeof(errmsg), "Stream video stopped");
             break;
         }
-        if (live_since && v->last_frame_ms && t - v->last_frame_ms >= 10000) {
+        if (live_since && v->last_frame_ms && t - v->last_frame_ms >= 5000) {
             failed = 1;
             snprintf(errmsg, sizeof(errmsg), "Stream video stopped");
             break;
