@@ -27,6 +27,8 @@ extern int scePadRead(int32_t handle, void *samples, int32_t count);
 extern int scePadClose(int32_t handle);
 extern int sceUserServiceInitialize(const void *params);
 extern int sceUserServiceGetInitialUser(int32_t *user_id);
+extern int sceShellCoreUtilGetUIStatus(unsigned long long *status);
+extern int sceShellCoreUtilIsImposeScreenOverlaid(void);
 
 #define PS_BUTTON_BIT 0x00010000u
 
@@ -44,6 +46,21 @@ static void pad_sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
+static void probe_ui_status(void) {
+    static int logged = 0;
+    static unsigned long long last_ui = 0;
+    static int last_impose = -1;
+    unsigned long long ui = 0;
+    int urc = sceShellCoreUtilGetUIStatus(&ui);
+    int imp = sceShellCoreUtilIsImposeScreenOverlaid();
+    if (!logged || ui != last_ui || imp != last_impose) {
+        logged = 1;
+        last_ui = ui;
+        last_impose = imp;
+        slog("[ui64] rc=%d status=%#llx impose=%d\n", urc, ui, imp);
+    }
+}
+
 static void *pad_thread(void *arg) {
     (void)arg;
     int32_t user = -1;
@@ -52,17 +69,44 @@ static void *pad_thread(void *arg) {
     int have_prev = 0;
     uint32_t prev = 0;
 
-    scePadInit();
-    sceUserServiceInitialize(NULL);
-    if (sceUserServiceGetInitialUser(&user) != 0) user = 0;
+    /* Let the coalesced ShellUI reinstall settle before touching the pad. */
+    pad_sleep_ms(10000);
+
+    int pad_init_rc = scePadInit();
+    int user_init_rc = sceUserServiceInitialize(NULL);
+    int initial_rc = sceUserServiceGetInitialUser(&user);
+    slog("[pad] init=%d user_init=%d initial_user=%d rc=%d\n",
+         pad_init_rc, user_init_rc, (int)user, initial_rc);
 
     while (atomic_load(&g_running)) {
+        probe_ui_status();
         if (handle < 0) {
-            handle = scePadOpen(user, 0, 0, NULL);
+            if (user >= 0) handle = scePadOpen(user, 0, 0, NULL);
+            if (handle < 0) {
+                for (int32_t u = 0; u < 8; u++) {
+                    if (u == user) continue;
+                    handle = scePadOpen(u, 0, 0, NULL);
+                    if (handle >= 0) {
+                        user = u;
+                        slog("[pad] opened with fallback user=%d\n", (int)user);
+                        break;
+                    }
+                }
+            }
+            if (handle < 0) {
+                for (int32_t u = 0; u < 8; u++) {
+                    handle = scePadOpen((int32_t)(0x10000000u + (uint32_t)u), 0, 0, NULL);
+                    if (handle >= 0) {
+                        user = (int32_t)(0x10000000u + (uint32_t)u);
+                        slog("[pad] opened user 0x%x\n", (unsigned)user);
+                        break;
+                    }
+                }
+            }
             if (handle < 0) {
                 if (!logged_no_pad) {
                     logged_no_pad = 1;
-                    slog("[pad] open failed (user=%d)\n", (int)user);
+                    slog("[pad] open failed for users 0..7 (initial=%d)\n", (int)user);
                 }
                 pad_sleep_ms(1000);
                 continue;

@@ -1,10 +1,61 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
 Дата: 27.12.2026
-База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 28e; версия `26.12.28e`.
+База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 28g; версия `26.12.28g`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 28f/28g: пад-ввод, LinkingManager и UI-status зонды
+
+Первая live-проверка 28e/28f показала:
+
+- `sceUserServiceGetInitialUser` из payload возвращает ошибку
+  (`rc=-2137784316`, user=-1), поэтому `scePadOpen(0..7)` не открывает
+  контроллер;
+- PS5 user id из user service — `0x10000000`-диапазон, а не 0..7;
+- в action-cards app нет `RN.Linking` (`[client] linking unavailable`),
+  поэтому нативный Watch-путь 28e не мог прочитать deep link;
+- после 28f автоперезапуск ShellUI **не завершился**:
+  `Executed coalesced SceShellUI restart (pid=184)` записан, но
+  `SceShellUI reloaded`/`Reinstalled` не появились; вероятно, нужен
+  ребут консоли;
+- NPXS40297 overlay HBC не был patch-нут в этой сессии (приложение уже
+  работало со старой JS-версией); новые изменения overlay-JS без
+  перезапуска/ребута не применяются.
+
+В 28g:
+
+- `pad_monitor` дополнительно перебирает user id
+  `0x10000000 + 0..7`; логирует init/initial-user/pad-open и начинает
+  опрос через 10 с после запуска, чтобы не мешать coalesced-перезапуску
+  ShellUI;
+- добавлены зонды `sceShellCoreUtilGetUIStatus` и
+  `sceShellCoreUtilIsImposeScreenOverlaid` (`[ui64]`), чтобы проверить,
+  можно ли использовать UI-status как признак открытого Control Center;
+- `system_ui` в `/api/overlay` и `/api/pip?meta` теперь принудительно
+  равен 1, пока `pad_monitor_ps_menu_open()` считает меню открытым. Это
+  позволяет **старому** overlay-JS прятать full по PS-кнопке без его
+  перезагрузки;
+- в PRELUDE_AC добавлен поиск `RN.Linking`, `NativeModules.LinkingManager`,
+  webpack-cache и slot-модулей с `getInitialURL`/`addEventListener`,
+  плюс `NativeEventEmitter`/`DeviceEventEmitter` для события `url`.
+  Диагностика пишет только факт/режим, без токена;
+- `DngStream` (28e) уже в action-cards prelude; меню Voice Overlay
+  сокращено до голосовых настроек.
+
+Ещё не проверено live:
+
+- откроется ли pad при user id `0x10000000..` из payload-процесса;
+- появится ли `LinkingManager` в action-cards app и придёт ли deep link
+  с `dng_t`/`dng_mode`;
+- стартует ли Watch после нажатия в уведомлении без браузера;
+- меняется ли `[ui64]` при нажатии PS;
+- применение нового overlay-JS: в этой сессии NPXS40297 не
+  перезагрузился, требуется ребут/перезапуск overlay-приложения.
+
+Сборка 28g: `OK -> out/ps5-discord-ng.elf (8400320 bytes)`, версия
+`26.12.28g`; `check_js` и `notify_json_selftest` прошли.
 
 ## 28e: PS-меню поверх full, нативные Watch-кнопки, отдельное меню стрима
 

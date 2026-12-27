@@ -102,7 +102,7 @@ done
     "$PREFIX/lib/libssl.a" \
     "$PREFIX/lib/libcrypto.a" \
     -lpthread -lkernel_sys \
-    -lSceAudioOut -lSceSysmodule -lSceNotification -lScePad -lSceUserService \
+    -lSceAudioOut -lSceSysmodule -lSceNotification -lScePad -lSceUserService -lSceSystemService \
     -o "$OUT/ps5-discord-ng.elf"
 
 strip --strip-debug "$OUT/ps5-discord-ng.elf"

@@ -804,6 +804,7 @@ static void handle_client(int cfd) {
         if (qparam_value(path, "meta")) {
             char meta[1024], name[128], jname[1024];
             int sysui = stream_gw_system_ui_state();
+            if (pad_monitor_ps_menu_open()) sysui = 1;
             int seen = stream_gw_system_ui_seen();
             int pip_w = 0, pip_h = 0;
             stream_pip_get_size(&pip_w, &pip_h);
@@ -1116,6 +1117,7 @@ static void handle_client(int cfd) {
         stream_gw_get_live_names_json_alloc(&live);
         const char *live_json = live ? live : "[]";
         int sysui = stream_gw_system_ui_state();
+        if (pad_monitor_ps_menu_open()) sysui = 1;
         char resp[4096];
         int rlen = snprintf(resp, sizeof(resp),
             "{\"supported\":%s,\"enabled\":%s,\"pos\":\"%s\",\"show_self\":%s,\"chat_toasts\":%s,"
