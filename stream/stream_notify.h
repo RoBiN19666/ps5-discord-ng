@@ -11,6 +11,10 @@ extern "C" {
  * stream_key is the Discord stream key used by the Watch action. */
 void stream_notify_stream_started(const char *name, const char *stream_key);
 
+/* Disable the custom interactive toast for this payload run.  Used by the
+ * ShellUI crash-recovery path while the user re-verifies the feature. */
+void stream_notify_set_enabled(int on);
+
 /* Build the native notification JSON without touching the console.  A
  * non-empty token adds the one-shot Watch action.  Returns 0 on success. */
 int stream_notify_build_json(const char *name, const char *stream_key,

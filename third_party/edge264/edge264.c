@@ -78,6 +78,9 @@
 
 #include "edge264_internal.h"
 
+_Static_assert(sizeof(Edge264Decoder) % 64 == 0,
+               "Edge264Decoder must be a multiple of its 64-byte alignment");
+
 #include "edge264_headers.c"
 
 
@@ -159,9 +162,14 @@ static int parse_end_of_sequence(Edge264Decoder *dec, int non_blocking, Edge264U
 
 
 Edge264Decoder *edge264_alloc(int n_threads, Edge264LogCb log_cb, void *log_arg, int log_mbs, Edge264AllocCb alloc_cb, Edge264FreeCb free_cb, void *alloc_arg) {
-	Edge264Decoder *dec = calloc(1, sizeof(Edge264Decoder));
+	/* The decoder contains SIMD-aligned members and vector loads; plain
+	 * calloc only guarantees max_align_t (usually 16 bytes).  On the PS5 this
+	 * showed up as SIGBUS at the second decoder allocation, when malloc
+	 * returned a non-64-byte-aligned block. */
+	Edge264Decoder *dec = aligned_alloc(64, sizeof(Edge264Decoder));
 	if (dec == NULL)
 		return NULL;
+	memset(dec, 0, sizeof(Edge264Decoder));
 	dec->currPic = dec->basePic = -1;
 	dec->PrevRefFrameNum[0] = dec->PrevRefFrameNum[1] = dec->prevFrameId = -1;
 	dec->taskPics_v = dec->get_frame_queue_v[0] = dec->get_frame_queue_v[1] = set8(-1);

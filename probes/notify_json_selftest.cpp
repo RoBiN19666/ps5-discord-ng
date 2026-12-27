@@ -29,8 +29,11 @@ int main() {
         check(raw["viewTemplateType"] == "InteractiveToastTemplateB", "template");
         check(raw["channelType"] == "Downloads", "channel type");
         check(raw["useCaseId"] == "IDC", "use case");
-        check(raw["soundEffect"] == "none", "silent platform cue");
+        check(!raw.contains("soundEffect"), "rawData is not the sound owner");
+        check(j["soundEffect"] == "none", "silent top-level platform cue");
+        check(!raw.contains("platformViews"), "optional preview view omitted");
         const auto &view = raw["viewData"];
+        check(!view["icon"]["parameters"].contains("iconSize"), "default icon size");
         check(view["subMessage"]["body"] == "Discord", "discord sub-message");
         check(view["message"]["body"] == std::string("Alice \"A\" started streaming"), "message");
         check(view["icon"]["type"] == "Url", "icon url");
@@ -45,6 +48,7 @@ int main() {
         check(view["actions"][1]["parameters"]["actionUrl"] == "psgm:play?id=NPXS40036",
               "open discord URL");
         check(j["createdDateTime"].is_string(), "timestamp");
+        check(j["isSummaryProhibited"] == true, "notification stays standalone");
         check(j["localNotificationId"].is_string() && !j["localNotificationId"].get<std::string>().empty(),
               "local id");
     }

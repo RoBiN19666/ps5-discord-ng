@@ -380,7 +380,7 @@ static const char PRELUDE_OV[] =
 "            });"
 "          }).catch(function(){busy=false;});"
 "        }"
-"        poll();var t=setInterval(poll,100);"
+"        poll();var t=setInterval(poll,200);"
 "        return function(){alive=false;clearInterval(t);};"
 "      },[en]);"
 "      function loaded(slot){"

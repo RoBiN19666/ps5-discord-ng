@@ -19,6 +19,8 @@ extern const unsigned char dng_notify_icon_end[];
 
 namespace {
 
+int g_native_notify_enabled = 1;
+
 int ensure_icon() {
     static int state = 0; /* 0 unknown, 1 ready, -1 unavailable */
     if (state) return state > 0;
@@ -43,6 +45,7 @@ void fallback_debug(const char *name) {
 
 extern "C" void stream_notify_stream_started(const char *name, const char *stream_key) {
     if (!name || !*name) return;
+    if (!__atomic_load_n(&g_native_notify_enabled, __ATOMIC_RELAXED)) return;
     if (!stream_key || !*stream_key || strlen(name) > 128) {
         fallback_debug(name);
         return;
@@ -66,4 +69,8 @@ extern "C" void stream_notify_stream_started(const char *name, const char *strea
     } else {
         slog("[notify] native stream notification %s\n", name);
     }
+}
+
+extern "C" void stream_notify_set_enabled(int on) {
+    __atomic_store_n(&g_native_notify_enabled, on ? 1 : 0, __ATOMIC_RELAXED);
 }

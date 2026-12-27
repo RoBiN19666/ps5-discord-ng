@@ -485,6 +485,20 @@ uint64_t now_ms() {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
+/* Keep the ShellUI image pipeline light.  The overlay maps the JPEG to the
+ * selected PiP box, so encoding at the displayed size avoids decoding and
+ * retaining a much larger bitmap for every frame. */
+static constexpr uint64_t kPipFrameIntervalMs = 200;
+
+static void pip_jpeg_dimensions(int *w, int *h) {
+    switch (stream_http_pip_size()) {
+    case 0: *w = 320; *h = 180; break;
+    case 2: *w = 640; *h = 360; break;
+    case 3: *w = 1280; *h = 720; break;
+    default: *w = 480; *h = 270; break;
+    }
+}
+
 void need_keyframe() {
     g_wait_key = true;
     g_need_key.store(1);
@@ -508,8 +522,10 @@ void present_picture(const VdecOutput &out, int disp_w, int disp_h) {
     if (sw <= 0 || sh <= 0) return;
     uint8_t *jpg = nullptr;
     size_t jpeg_len = 0;
+    int dst_w = 480, dst_h = 270;
+    pip_jpeg_dimensions(&dst_w, &dst_h);
     if (stream_nv12_jpeg((const uint8_t *)out.frame_buffer, out.frame_pitch_in_bytes,
-                         (int)out.frame_height, sw, sh, 640, 360, 60, &jpg, &jpeg_len) == 0) {
+                         (int)out.frame_height, sw, sh, dst_w, dst_h, 60, &jpg, &jpeg_len) == 0) {
         stream_pip_upload_native(jpg, jpeg_len);
         free(jpg);
     }
@@ -541,7 +557,7 @@ void sw_drain_frames(void) {
         if (!stream_http_pip_enabled()) continue;
         static uint64_t last_jpeg = 0;
         uint64_t t = now_ms();
-        if (last_jpeg && t - last_jpeg < 100) continue;
+        if (last_jpeg && t - last_jpeg < kPipFrameIntervalMs) continue;
         if (!fr.samples[0] || !fr.samples[1] || !fr.samples[2] ||
             fr.width_Y <= 0 || fr.height_Y <= 0 ||
             fr.stride_Y <= 0 || fr.stride_C <= 0) continue;
@@ -558,9 +574,8 @@ void sw_drain_frames(void) {
                  fr.width_Y, fr.height_Y, count ? sum / count : 0);
             g_sw_luma_debug++;
         }
-        int full_pip = stream_http_pip_full();
-        int dst_w = full_pip ? 1280 : 640;
-        int dst_h = full_pip ? 720 : 360;
+        int dst_w = 480, dst_h = 270;
+        pip_jpeg_dimensions(&dst_w, &dst_h);
         uint8_t *jpg = nullptr;
         size_t jpeg_len = 0;
         if (stream_yuv420_jpeg(fr.samples[0], fr.stride_Y,
@@ -779,7 +794,7 @@ void *video_thread(void *) {
                 need_keyframe();
             } else if (stream_http_pip_enabled()) {
                 uint64_t t = now_ms();
-                if (!last_jpeg || t - last_jpeg >= 100) {
+                if (!last_jpeg || t - last_jpeg >= kPipFrameIntervalMs) {
                     last_jpeg = t;
                     present_picture(out, item.w, item.h);
                 }

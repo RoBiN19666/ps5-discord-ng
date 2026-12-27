@@ -243,6 +243,26 @@ int stream_http_pip_full(void) {
     return v;
 }
 
+int stream_http_pip_size(void) {
+    pthread_mutex_lock(&g_cfg_mtx);
+    ov_load_cfg_locked();
+    int v = 1;
+    if (strcmp(g_pip_size, "small") == 0) v = 0;
+    else if (strcmp(g_pip_size, "large") == 0) v = 2;
+    else if (strcmp(g_pip_size, "full") == 0) v = 3;
+    pthread_mutex_unlock(&g_cfg_mtx);
+    return v;
+}
+
+void stream_http_disable_pip(void) {
+    pthread_mutex_lock(&g_cfg_mtx);
+    ov_load_cfg_locked();
+    g_pip_enabled = 0;
+    ov_save_cfg_locked();
+    pthread_mutex_unlock(&g_cfg_mtx);
+    stream_pip_clear();
+}
+
 int stream_http_pip_enabled(void) {
     pthread_mutex_lock(&g_cfg_mtx);
     ov_load_cfg_locked();

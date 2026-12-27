@@ -175,6 +175,13 @@ int main(int argc, char **argv) {
             free(sample);
             return 2;
         }
+        if (((uintptr_t)dec & 63u) != 0) {
+            fprintf(stderr, "edge264 decoder pointer is not 64-byte aligned\n");
+            edge264_free(&dec);
+            free(padded);
+            free(sample);
+            return 2;
+        }
         int rc = decode_buffer(dec, padded + PAD, sample_len);
         if (verbose) { fprintf(stderr, "  free decoder\n"); fflush(stderr); }
         edge264_free(&dec);

@@ -32,8 +32,7 @@ extern "C" int stream_notify_build_json(const char *name, const char *stream_key
         if (have_icon) {
             view["icon"] = {
                 {"type", "Url"},
-                {"parameters", {{"url", "/user/data/notifi/dng_discord.png"},
-                                {"iconSize", "Square"}}}
+                {"parameters", {{"url", "/user/data/notifi/dng_discord.png"}}}
             };
         } else {
             view["icon"] = {
@@ -77,20 +76,15 @@ extern "C" int stream_notify_build_json(const char *name, const char *stream_key
             {"toastOverwriteType", "No"},
             {"isImmediate", true},
             {"priority", 100},
-            {"soundEffect", "none"},
             {"viewData", view},
-            {"platformViews", {
-                {"previewDisabled", {
-                    {"viewData", {
-                        {"icon", view["icon"]},
-                        {"message", {{"body", std::string(name) + " started streaming"}}}
-                    }}
-                }}
-            }}
         };
         json root = {
             {"rawData", raw},
             {"createdDateTime", created},
+            /* Keep each stream alert standalone; these fields are read from the
+             * top-level notification model, not from rawData. */
+            {"soundEffect", "none"},
+            {"isSummaryProhibited", true},
             {"localNotificationId", id}
         };
         std::string payload = root.dump(-1, ' ', false, json::error_handler_t::replace);

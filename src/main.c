@@ -54,6 +54,7 @@
 #include "stream_http.h"
 #include "stream_log.h"
 #include "stream_native.h"
+#include "stream_notify.h"
 #include "stream_ws.h"
 #include "shellui_coord.h"
 #include "update_check.h"
@@ -1856,9 +1857,10 @@ int main(void) {
     int ld_miss_cnt = 0;
     unsigned proc_tick = 0;
     unsigned coord_tick = 0;
-    time_t last_shell_restart = 0;
-    int shell_restart_burst = 0;
-    int shell_reinstall_disabled = 0;
+time_t last_shell_restart = 0;
+int shell_restart_burst = 0;
+int shell_reinstall_disabled = 0;
+int shell_crash_safe_mode = 0;
     uint32_t last_ident_seq = 0;
     struct shellui_gw_state last_shell_gw = {0};
     /* If Hermes UI was freshly hooked (not already in vslot), request a coalesced
@@ -1978,13 +1980,30 @@ int main(void) {
                 if (intentional) {
                     shell_reinstall_disabled = 0;
                     shell_restart_burst = 0;
+                    shell_crash_safe_mode = 0;
                 }
+                int skip_shell_reinstall = 0;
                 if (!intentional && (shell_reinstall_disabled || shell_restart_burst >= 2)) {
-                    shell_reinstall_disabled = 1;
-                    dlog("CRASH-LOOP GUARD: SceShellUI restarted %d times in <60s (pid=%d) — skipping reinstall to keep ShellUI stable\n",
-                         shell_restart_burst, (int)np);
-                    dng_notify("Discord NG %s: ShellUI crash loop detected — paused auto-reinstall", DNG_VERSION);
-                } else {
+                    if (!shell_crash_safe_mode && !shell_reinstall_disabled) {
+                        /* First crash burst: remove the two RN-heavy optional
+                         * features and try one clean reinstall so Go Live is
+                         * not permanently lost. */
+                        shell_crash_safe_mode = 1;
+                        shell_restart_burst = 0;
+                        stream_http_disable_pip();
+                        stream_notify_set_enabled(0);
+                        dlog("SHELLUI SAFE MODE: disabled native PiP and interactive stream notifications (pid=%d) — reinstalling to restore Go Live\n",
+                             (int)np);
+                        dng_notify("Discord NG %s: ShellUI crashed repeatedly — native PiP and stream notifications disabled", DNG_VERSION);
+                    } else {
+                        shell_reinstall_disabled = 1;
+                        dlog("CRASH-LOOP GUARD: SceShellUI restarted %d times in <60s (pid=%d) — skipping reinstall to keep ShellUI stable\n",
+                             shell_restart_burst, (int)np);
+                        dng_notify("Discord NG %s: ShellUI crash loop detected — paused auto-reinstall", DNG_VERSION);
+                        skip_shell_reinstall = 1;
+                    }
+                }
+                if (!skip_shell_reinstall) {
                     dlog("SceShellUI %s (new pid=%d) — waiting for modules...\n",
                          intentional ? "reloaded" : "crashed/restarted", (int)np);
                     /* Poll fast (100 ms, up to 30 s) so we hook libhermes before RN bundles evaluate */

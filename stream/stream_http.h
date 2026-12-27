@@ -25,6 +25,10 @@ int stream_http_stream_volume(void);
 int stream_http_stream_muted(void);
 int stream_http_pip_enabled(void);
 int stream_http_pip_full(void);
+/* 0=small, 1=medium, 2=large, 3=full. */
+int stream_http_pip_size(void);
+/* Crash-recovery: disable the native PiP and persist the setting. */
+void stream_http_disable_pip(void);
 
 /* One-shot token for the Watch action of a native PS5 stream notification. */
 int stream_http_notify_token_create(const char *key, char *out, size_t cap);

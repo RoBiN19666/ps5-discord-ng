@@ -13,6 +13,11 @@ The following small backports keep worker threads from racing decoder teardown
 - `edge264.c`: replace `pthread_cancel` with a `quit` flag, a task-ready
   broadcast, and `pthread_join` in both `edge264_free` and the thread-creation
   failure path.
+- `edge264.c`: allocate `Edge264Decoder` with `aligned_alloc(64, ...)` and
+  zero it, instead of `calloc`. The structure contains 64-byte SIMD-aligned
+  members; a plain `calloc` only guarantees 16-byte alignment and produced a
+  `SIGBUS` on the PS5 at the second decoder allocation. A static assertion
+  keeps the allocation size a multiple of 64.
 - `edge264_headers.c`: workers wake on `quit` and exit before touching the
   decoder again.
 - `edge264_internal.h`: add the `quit` field to `Edge264Decoder`.
