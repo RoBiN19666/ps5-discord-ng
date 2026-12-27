@@ -59,6 +59,13 @@ jobs:
       - name: Build and run Edge264 ASan integration test
         run: bash probes/run_edge264_tests.sh
 
+  depacketizer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run H.264 depacketizer ASan fuzz test
+        run: bash probes/run_h264_rx_tests.sh
+
   rtp:
     runs-on: ubuntu-latest
     steps:

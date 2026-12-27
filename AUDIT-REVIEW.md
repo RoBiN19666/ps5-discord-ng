@@ -37,7 +37,7 @@
 | F9 | **Закрыт** | `/api/status` экранирует все строки; `last_error` из `vc_cmd/ack` санитизируется; все `snprintf`-ответы ограничиваются по размеру. Использован собственный bounded escaper вместо перевода C-модуля на C++/nlohmann. |
 | F10 | **Закрыт** | Общий mutex для overlay/PiP/volume-настроек; загрузка конфига и снимок ответа — под ним. |
 | F11 | **Закрыт** | X-бит очищается при `X=1` независимо от длины extension; добавлен zero-length тест. |
-| F12 | **Частично** | Добавлены CI (embedded JS panel/watch/setup, JSON escape, HTTP Host/header guard, MP4 OOM/valid, RTP/extension, provenance, Edge264 ASan), host-тесты MP4 OOM, RTP zero-extension, shared HTTP guard и `notify_json_selftest` для нативного уведомления. **Осталось:** мутационный fuzz Edge264 выявляет внутренние дефекты (не входит в CI), нет fuzz-теста депакетизатора, end-to-end DAVE-теста и live-теста конкурентного `watch/start`. |
+| F12 | **Частично** | Добавлены CI (embedded JS panel/watch/setup, JSON escape, HTTP Host/header guard, MP4 OOM/valid, RTP/extension, provenance, Edge264 ASan, H.264 depacketizer ASan fuzz), host-тесты MP4 OOM, RTP zero-extension, shared HTTP guard и `notify_json_selftest` для нативного уведомления. **Осталось:** мутационный fuzz Edge264 выявляет внутренние дефекты (не входит в CI), нет end-to-end DAVE-теста и live-теста конкурентного `watch/start`. |
 
 Живая проверка на PS5 остаётся обязательной: новый фазовый токен-гейт, `Host`/`X-DNG-CSRF` для native UI и web, и реальный `4004`-сценарий на текущем железе не запускались.
 
