@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <deque>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -1052,6 +1053,17 @@ void stream_native_video_feed(const uint8_t *au, size_t au_len,
                               const uint8_t *pps, size_t pps_len,
                               uint32_t pts, int idr, int disp_w, int disp_h) {
     if (!g_active || !g_video_ok || !au || !au_len) return;
+    /* With Stream PiP turned off the browser viewer is the only consumer of
+     * H.264. Do not run the in-process decoder (Edge264 fallback) at all in
+     * that configuration; the browser decodes in its own sandbox. Require a
+     * fresh keyframe if PiP is turned back on during this watch. */
+    if (!stream_http_pip_enabled()) {
+        pthread_mutex_lock(&g_video_mtx);
+        g_wait_key = true;
+        g_need_key.store(1);
+        pthread_mutex_unlock(&g_video_mtx);
+        return;
+    }
     static const uint8_t sc[4] = {0, 0, 0, 1};
     pthread_mutex_lock(&g_video_mtx);
     if (!g_active) {
@@ -1084,21 +1096,31 @@ void stream_native_video_feed(const uint8_t *au, size_t au_len,
     item.idr = idr;
     item.w = disp_w;
     item.h = disp_h;
-    item.data.reserve(au_len + extra);
-    if (idr && sps && sps_len) {
-        item.data.insert(item.data.end(), sc, sc + 4);
-        item.data.insert(item.data.end(), sps, sps + sps_len);
+    try {
+        item.data.reserve(au_len + extra);
+        if (idr && sps && sps_len) {
+            item.data.insert(item.data.end(), sc, sc + 4);
+            item.data.insert(item.data.end(), sps, sps + sps_len);
+        }
+        if (idr && pps && pps_len) {
+            item.data.insert(item.data.end(), sc, sc + 4);
+            item.data.insert(item.data.end(), pps, pps + pps_len);
+        }
+        item.data.insert(item.data.end(), au, au + au_len);
+        if (idr) {
+            g_wait_key = false;
+            g_need_key.store(0);
+        }
+        g_aus.push_back(std::move(item));
+    } catch (const std::bad_alloc &) {
+        g_aus.clear();
+        g_wait_key = true;
+        g_need_key.store(1);
+        slog("[native] out of memory queuing a %zu byte H.264 AU; waiting for keyframe\n",
+             au_len);
+        pthread_mutex_unlock(&g_video_mtx);
+        return;
     }
-    if (idr && pps && pps_len) {
-        item.data.insert(item.data.end(), sc, sc + 4);
-        item.data.insert(item.data.end(), pps, pps + pps_len);
-    }
-    item.data.insert(item.data.end(), au, au + au_len);
-    if (idr) {
-        g_wait_key = false;
-        g_need_key.store(0);
-    }
-    g_aus.push_back(std::move(item));
     pthread_cond_signal(&g_video_cv);
     pthread_mutex_unlock(&g_video_mtx);
 }
@@ -1113,7 +1135,14 @@ void stream_native_audio_feed(const uint8_t *opus, size_t len) {
         return;
     }
     pthread_mutex_lock(&g_audio_mtx);
-    for (int i = 0; i < n * 2; ++i) g_pcm.push_back(pcm[i]);
+    try {
+        for (int i = 0; i < n * 2; ++i) g_pcm.push_back(pcm[i]);
+    } catch (const std::bad_alloc &) {
+        g_pcm.clear();
+        slog("[native] out of memory queuing decoded audio\n");
+        pthread_mutex_unlock(&g_audio_mtx);
+        return;
+    }
     while (g_pcm.size() > kPcmCap) g_pcm.pop_front();
     g_audio_started = true;
     pthread_cond_signal(&g_audio_cv);
@@ -1121,7 +1150,7 @@ void stream_native_audio_feed(const uint8_t *opus, size_t len) {
 }
 
 int stream_native_needs_keyframe(void) {
-    return g_need_key.load() && !g_video_unavailable.load();
+    return g_need_key.load() && !g_video_unavailable.load() && stream_http_pip_enabled();
 }
 
 int stream_native_audio_active(void) {

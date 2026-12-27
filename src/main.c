@@ -21,6 +21,7 @@
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -885,8 +886,21 @@ static int remote_write_d(pid_t pid, uintptr_t a, const void *s, size_t l) {
     iod.piod_len = l;
     return sys_ptrace(PT_IO, pid, (caddr_t)&iod, 0);
 }
+static int remote_read_d(pid_t pid, uintptr_t a, void *o, size_t l) {
+    struct ptrace_io_desc iod = {0};
+    iod.piod_op = PIOD_READ_D;
+    iod.piod_offs = (void *)a;
+    iod.piod_addr = o;
+    iod.piod_len = l;
+    return sys_ptrace(PT_IO, pid, (caddr_t)&iod, 0);
+}
 
 static pthread_mutex_t g_ptrace_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* Cross-process read for the gateway's native-READY handshake. */
+int ps5_bridge_read(pid_t pid, uintptr_t addr, void *buf, size_t len) {
+    return remote_read(pid, addr, buf, len);
+}
 
 /* Thread-safe brief attach + PT_IO write + detach for stream bridge commands */
 int ps5_bridge_write(pid_t pid, uintptr_t addr, const void *buf, size_t len) {
@@ -905,6 +919,42 @@ int ps5_bridge_write(pid_t pid, uintptr_t addr, const void *buf, size_t len) {
         rc = remote_write_d(pid, addr, buf, len);
         sys_ptrace(PT_DETACH, pid, 0, 0);
         if (rc == 0) break;
+        usleep(25000);
+    }
+    pthread_mutex_unlock(&g_ptrace_mtx);
+    return rc;
+}
+
+/* Atomic payload claim for the ShellUI token gate. The cave's token hook can
+ * be preempted between reading its phase and setting native_priority; freezing
+ * ShellUI here lets us read priority and write "payload identifying" as one
+ * operation. Returns 1 = payload owns IDENTIFY, 0 = native asked first,
+ * -1 = attach/read/write failed. */
+int ps5_bridge_claim_payload(pid_t pid, uintptr_t state_addr, uintptr_t prio_addr) {
+    pthread_mutex_lock(&g_ptrace_mtx);
+    int rc = -1;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (sys_ptrace(PT_ATTACH, pid, 0, 0) != 0) {
+            usleep(25000);
+            continue;
+        }
+        if (waitpid(pid, 0, 0) == -1) {
+            sys_ptrace(PT_DETACH, pid, 0, 0);
+            usleep(25000);
+            continue;
+        }
+        uint32_t prio = 0;
+        if (remote_read_d(pid, prio_addr, &prio, sizeof(prio)) == 0) {
+            if (prio != 0) {
+                rc = 0;
+            } else {
+                uint32_t state[2] = {0, 2}; /* ready=0, phase=2 */
+                if (remote_write_d(pid, state_addr, state, sizeof(state)) == 0)
+                    rc = 1;
+            }
+        }
+        sys_ptrace(PT_DETACH, pid, 0, 0);
+        if (rc >= 0) break;
         usleep(25000);
     }
     pthread_mutex_unlock(&g_ptrace_mtx);
@@ -1232,7 +1282,6 @@ static void shutdown_and_exit(const char *why) {
 
 /* Set by the web panel's sign-out; the watcher loop then switches back to setup. */
 static volatile int g_signed_out = 0;
-static int g_shell_gw_ready_sent = 0;
 /* Set by web panel reload button; routed through shellui_coord. */
 static volatile int g_reload_shellui = 0;
 
@@ -1329,6 +1378,12 @@ static int web_logout(char *msg, size_t cap) {
  * (token already redacted) by hook_send_text in caves/shellui_cave.c. */
 #define SH_CTX_IDENT_SEQ 0x1a0u
 #define SH_CTX_GW_READY  0x1acu
+#define SH_CTX_GW_PHASE  0x1b0u
+#define SH_CTX_NATIVE_PRIO 0x1b4u
+#define SH_CTX_SLEEP_FN  0x1b8u
+#define SH_CTX_GW_WAIT_CALLS 0x1c0u
+#define SH_CTX_GW_WAIT_TIMEOUTS 0x1c4u
+#define SH_CTX_GW_WAIT_LAST_MS 0x1c8u
 #define SH_IDENT_OFF     0xC80u
 #define SH_IDENT_CAP     0x380u
 static void log_shellui_identify(pid_t shell_pid, uintptr_t sh_cave, uint32_t *last_seq) {
@@ -1346,6 +1401,57 @@ static void log_shellui_identify(pid_t shell_pid, uintptr_t sh_cave, uint32_t *l
     if (remote_read(shell_pid, sh_cave + SH_IDENT_OFF, buf, n)) return;
     buf[n] = '\0';
     dlog("ShellUI Discord IDENTIFY #%u: %s\n", hdr[0], buf);
+}
+
+/* Log the state of ShellUI's own Discord gateway client when it changes. Joining
+ * voice and Game Base depend on this client, not on the payload's gateway.
+ * The MessagesAccessorImpl layout is the same on every supported firmware. */
+#define SH_CTX_LAST_ACCESSOR 0x40u
+static atomic_int g_native_gw_status = ATOMIC_VAR_INIT(-1);
+int shellui_native_gateway_status(void) {
+    return atomic_load_explicit(&g_native_gw_status, memory_order_relaxed);
+}
+struct shellui_gw_state {
+    uint32_t status, start_type, connect_res, identify_res, close_code, close_err;
+    uint32_t has_session, has_seq;
+};
+static void log_shellui_gateway(pid_t shell_pid, uintptr_t sh_cave, struct shellui_gw_state *last) {
+    static const char *const names[] = {
+        "none", "initializing", "initialize error", "connecting", "connect error",
+        "identifying", "resuming", "identified", "identify error", "ready",
+        "JSON parse error", "socket closed", "socket error"
+    };
+    uint64_t obj = 0, session = 0;
+    int64_t seq = 0;
+    uint32_t closes[2], st[4], session_len = 0;
+    static uint32_t last_wait[3];
+    uint32_t wait_stats[3] = {0, 0, 0};
+    if (remote_read(shell_pid, sh_cave + SH_CTX_GW_WAIT_CALLS, wait_stats, sizeof(wait_stats)) == 0 &&
+        memcmp(wait_stats, last_wait, sizeof(wait_stats)) != 0) {
+        memcpy(last_wait, wait_stats, sizeof(last_wait));
+        dlog("ShellUI token-gate waits: calls=%u timeouts=%u last_sleep_iters=%u\n",
+             wait_stats[0], wait_stats[1], wait_stats[2]);
+    }
+    atomic_store_explicit(&g_native_gw_status, -1, memory_order_relaxed);
+    if (remote_read(shell_pid, sh_cave + SH_CTX_LAST_ACCESSOR, &obj, sizeof(obj)) || !obj) return;
+    if (remote_read(shell_pid, obj + 0xa0, &session, sizeof(session)) ||
+        remote_read(shell_pid, obj + 0x188, &seq, sizeof(seq)) ||
+        remote_read(shell_pid, obj + 0x198, closes, sizeof(closes)) ||
+        remote_read(shell_pid, obj + 0x1d0, st, sizeof(st))) return;
+    if (st[1] >= sizeof(names) / sizeof(names[0])) return; /* not the accessor any more */
+    atomic_store_explicit(&g_native_gw_status, (int)st[1], memory_order_relaxed);
+    if (session && remote_read(shell_pid, session + 0x10, &session_len, sizeof(session_len))) return;
+
+    struct shellui_gw_state now = {
+        .status = st[1], .start_type = st[0], .connect_res = st[2], .identify_res = st[3],
+        .close_code = closes[0], .close_err = closes[1],
+        .has_session = session_len != 0, .has_seq = seq > 0,
+    };
+    if (memcmp(&now, last, sizeof(now)) == 0) return;
+    *last = now;
+    dlog("ShellUI Discord client: %s (status=%u start=%u session=%u seq=%lld connect=0x%x identify=0x%x close=%u/0x%x)\n",
+         names[now.status], now.status, now.start_type, now.has_session, (long long)seq,
+         now.connect_res, now.identify_res, now.close_code, now.close_err);
 }
 
 static void write_state_file(pid_t shell_pid, pid_t party_pid,
@@ -1437,6 +1543,15 @@ static int install_shellui_unlocked(pid_t shell_pid, const struct fw_profile *fw
     memcpy(img + 0x80, token, strlen(token) + 1);
     memcpy(img + 0x180, tok_type, strlen(tok_type) + 1);
     {
+        intptr_t sleep_fn = kernel_dynlib_resolve(shell_pid, 0x1, "1jfXLRVzisc");
+        if (!sleep_fn) sleep_fn = kernel_dynlib_resolve(shell_pid, 0x2001, "1jfXLRVzisc");
+        if (sleep_fn) {
+            put64(img + SH_CTX_SLEEP_FN, (uint64_t)sleep_fn);
+        } else {
+            dlog("WARN: sceKernelUsleep not resolved in SceShellUI; using pause fallback\n");
+        }
+    }
+    {
         const char *wp = dng_ident_web_properties();
         size_t wlen = strlen(wp);
         if (wlen < SH_WEB_PROPS_CAP) memcpy(img + SH_WEB_PROPS_OFF, wp, wlen + 1);
@@ -1483,7 +1598,11 @@ static int install_shellui(pid_t shell_pid, const struct fw_profile *fw,
     int afd = shellui_coord_attach_lock(5000);
     int rc = install_shellui_unlocked(shell_pid, fw, token, tok_type, raw_mode,
                                       da_out, mono_out, cave_out);
-    if (rc == 0) g_shell_gw_ready_sent = 0;
+    if (rc == 0) {
+        stream_gw_set_shellui(shell_pid, *cave_out);
+        atomic_store_explicit(&g_native_gw_status, -1, memory_order_relaxed);
+        dlog("ShellUI token gate armed: native-first on gw_phase 1, bounded sleep wait on gw_phase 2/3\n");
+    }
     shellui_coord_attach_unlock(afd);
     return rc;
 }
@@ -1741,6 +1860,7 @@ int main(void) {
     int shell_restart_burst = 0;
     int shell_reinstall_disabled = 0;
     uint32_t last_ident_seq = 0;
+    struct shellui_gw_state last_shell_gw = {0};
     /* If Hermes UI was freshly hooked (not already in vslot), request a coalesced
      * SceShellUI restart via shellui_coord (3.5s sliding debounce / 10s max cap,
      * single 1s warning toast) so all autoloaded payloads share one reload. */
@@ -1777,15 +1897,13 @@ int main(void) {
         int need_reauth = stream_gw_take_reauth();
         if (need_reauth && !g_signed_out) {
             dlog("Discord rejected the saved token (4004) — switching back to sign-in page\n");
-            /* Stop the old gateway before deleting its token.  Without this
-             * a straggling 4004 from the old connection can set reauth again
-             * right after the user signs in, wiping the new vault. */
+            /* Stop the old gateway so a straggling 4004 cannot set reauth again
+             * after a new sign-in. Keep the old vault/token until the QR flow
+             * succeeds: a transient gateway conflict must never destroy the
+             * saved sign-in. */
             stream_gw_stop_all();
             (void)stream_gw_take_reauth();
             unlink(REAUTH_PATH);
-            unlink(VAULT_PATH);
-            unlink(TOKEN_PATH);
-            unlink(MODE_PATH);
             g_signed_out = 1;
         }
 
@@ -1793,17 +1911,6 @@ int main(void) {
         if (++proc_tick >= 40u) {
             proc_tick = 0;
             if (stop_requested()) shutdown_and_exit("stop requested by a newer copy");
-            if (!g_shell_gw_ready_sent && shell_pid > 0 && sh_cave) {
-                stream_status_t sst;
-                stream_gw_get_status(&sst);
-                if (sst.gw_connected && sst.user_id[0]) {
-                    uint32_t one = 1;
-                    if (ps5_bridge_write(shell_pid, sh_cave + SH_CTX_GW_READY, &one, 4) == 0) {
-                        g_shell_gw_ready_sent = 1;
-                        dlog("Go Live gateway READY — allowing the native voice daemon to use Discord\n");
-                    }
-                }
-            }
             if (g_signed_out) {
                 g_signed_out = 0;
                 dlog("signed out from the web panel — switching back to setup page\n");
@@ -1961,7 +2068,10 @@ int main(void) {
             /* Mirror Sony's own party / Discord daemon logs (read-only diagnostics) */
             if (pd_base && fw->pd_log_ring)
                 syslog_pump_party(party_pid, pd_base + fw->pd_log_ring);
-            if (sh_cave) log_shellui_identify(shell_pid, sh_cave, &last_ident_seq);
+            if (sh_cave) {
+                log_shellui_identify(shell_pid, sh_cave, &last_ident_seq);
+                log_shellui_gateway(shell_pid, sh_cave, &last_shell_gw);
+            }
             if (last_ld_base && fw->ld_log_sink) {
                 pid_t ddp = find_pid("SceDiscordDaemon");
                 if (ddp > 0) syslog_pump_daemon(ddp, last_ld_base + fw->ld_log_sink);

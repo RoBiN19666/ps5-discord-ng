@@ -136,22 +136,22 @@ static int run_case(stream_rtp_t *rtp, int sfd, struct sockaddr_in *client,
     uint8_t header[32];
     memset(header, 0, sizeof(header));
     size_t base = 12u + (size_t)csrc_count * 4u;
-    header[0] = (uint8_t)(0x80u | (with_ext ? 0x10u : 0u) | (uint8_t)csrc_count);
+    header[0] = (uint8_t)(0x80u | (with_ext != 0 ? 0x10u : 0u) | (uint8_t)csrc_count);
     header[1] = 103;
     put16(header + 2, 4242);
     put32(header + 4, 90000);
     put32(header + 8, 0x11223344u);
     for (int i = 0; i < csrc_count; i++) put32(header + 12 + i * 4, 0x55667700u + (uint32_t)i);
     size_t aad_len = base;
-    if (with_ext) {
+    if (with_ext != 0) {
         header[base + 0] = 0xbe;
         header[base + 1] = 0xde;
-        put16(header + base + 2, (uint16_t)(sizeof(ext_body) / 4));
+        put16(header + base + 2, (uint16_t)(with_ext == 2 ? 0 : sizeof(ext_body) / 4));
         aad_len = base + 4;
     }
     uint8_t body[64];
     size_t body_len = 0;
-    if (with_ext) memcpy(body + body_len, ext_body, sizeof(ext_body)), body_len += sizeof(ext_body);
+    if (with_ext == 1) memcpy(body + body_len, ext_body, sizeof(ext_body)), body_len += sizeof(ext_body);
     memcpy(body + body_len, payload, sizeof(payload));
     body_len += sizeof(payload);
 
@@ -248,6 +248,8 @@ int main(void) {
                          STREAM_RTP_MODE_AES256_GCM_RTPSIZE, key, 1, 0);
     failures += run_case(rtp, sfd, &client, EVP_aead_aes_256_gcm(),
                          STREAM_RTP_MODE_AES256_GCM_RTPSIZE, key, 1, 1);
+    failures += run_case(rtp, sfd, &client, EVP_aead_aes_256_gcm(),
+                         STREAM_RTP_MODE_AES256_GCM_RTPSIZE, key, 1, 2);
     failures += run_case(rtp, sfd, &client, EVP_aead_xchacha20_poly1305(),
                          STREAM_RTP_MODE_XCHACHA20_POLY1305_RTPSIZE, key, 1, 1);
     stream_rtp_close(rtp);

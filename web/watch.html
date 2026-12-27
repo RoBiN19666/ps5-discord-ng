@@ -66,6 +66,7 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
     <button class="btn quiet" id="tvBtn">Show on PS5</button>
     <button class="btn quiet" id="pipBtn">PiP</button>
     <button class="btn quiet" id="fs">Fullscreen</button>
+    <button class="btn quiet" id="stopBtn">Stop</button>
   </div>
   <div class="volbar">
     <button class="btn quiet" id="muteBtn">Mute</button>
@@ -77,6 +78,14 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
 </div>
 <script>
 (() => {
+  const __dngFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const opts = Object.assign({}, init || {});
+    const headers = new Headers(opts.headers || {});
+    headers.set('X-DNG-CSRF', '1');
+    opts.headers = headers;
+    return __dngFetch(input, opts);
+  };
   const $ = id => document.getElementById(id);
   const params = new URLSearchParams(location.search);
   const key = params.get('key') || '';
@@ -98,6 +107,9 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const post = (url, opts) => fetch(url, Object.assign({method:'POST'}, opts || {}));
+  const dngBeacon = url => {
+    try { fetch(url, {method:'POST', keepalive:true}).catch(() => {}); } catch (e) {}
+  };
 
   function setStatus(text, cls) {
     $('status').textContent = text;
@@ -120,7 +132,7 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
     setStatus(title, 'warn');
     showOverlay(title, text, {spin:false, retry:true});
     if (sessionStarted) {
-      try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {}
+      dngBeacon('/api/watch/stop?sid=' + sid);
     }
   }
 
@@ -138,7 +150,7 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
 
   function tvClearBeacon() {
     if (!tvOn) return;
-    try { navigator.sendBeacon('/api/pip/clear'); } catch (e) {}
+    dngBeacon('/api/pip/clear');
   }
 
   function tvFailed(text) {
@@ -313,7 +325,7 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
         sid = d.sid || 0;
         sessionStarted = true;
         if (stopped) {
-          try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {}
+          dngBeacon('/api/watch/stop?sid=' + sid);
           return;
         }
         break;
@@ -633,6 +645,16 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
     if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
     else if (el.webkitEnterFullscreen) el.webkitEnterFullscreen();
   };
+  $('stopBtn').onclick = async () => {
+    stopped = true;
+    stopTv(true);
+    try { video.pause(); } catch (e) {}
+    if (sessionStarted) {
+      try { await fetch('/api/watch/stop?sid=' + sid, {method:'POST'}); } catch (e) {}
+    }
+    setStatus('Stopped', '');
+    showOverlay('Watch stopped', 'The stream was stopped on this page.', {spin:false});
+  };
   $('tvBtn').onclick = () => {
     if (nativeLive) return;
     if (tvOn) { stopTv(true); return; }
@@ -659,7 +681,7 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
     if (tvOn) tvClearBeacon();
     stopTv(false);
     if (sessionStarted) {
-      try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {}
+      dngBeacon('/api/watch/stop?sid=' + sid);
     }
   };
 
@@ -667,13 +689,13 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
     stopped = true;
     if (tvOn) tvClearBeacon();
     stopTv(false);
-    if (sessionStarted) { try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {} }
+    if (sessionStarted) dngBeacon('/api/watch/stop?sid=' + sid);
   });
   addEventListener('beforeunload', () => {
     stopped = true;
     if (tvOn) tvClearBeacon();
     stopTv(false);
-    if (sessionStarted) { try { navigator.sendBeacon('/api/watch/stop?sid=' + sid); } catch (e) {} }
+    if (sessionStarted) dngBeacon('/api/watch/stop?sid=' + sid);
   });
 
   startWatch().catch(e => {

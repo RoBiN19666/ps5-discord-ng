@@ -81,6 +81,9 @@ void stream_gw_get_status(stream_status_t *out);
  */
 void stream_gw_set_daemon_bridge(int dd_pid, uint64_t dd_cave);
 
+/* Shared ShellUI token-gating state (see caves/shellui_cave.c). */
+void stream_gw_set_shellui(int shell_pid, uintptr_t cave);
+
 /* Cached guild/category/voice channel list (sorted in Discord category+position order).
  * Allocates a NUL-terminated buffer into *out (caller frees with free()) and returns
  * its byte length (excluding NUL), or -1 on error. */
@@ -132,6 +135,13 @@ int stream_gw_request_call_sync(const char *channel_id);
 uint32_t stream_gw_controller_focus_seq(void);
 uint32_t stream_gw_controller_focus_app(void);
 uint32_t stream_gw_game_app_id(void);
+
+/* Cached result of sceSystemServiceGetStatus: -1 unknown/unavailable,
+ * 0 = system UI is not overlaid, 1 = Control Center/quick menu is overlaid.
+ * stream_gw_system_ui_seen() stays 1 once the overlay has been observed, so
+ * the UI can refuse to enter a native Full Screen it cannot guarantee exiting. */
+int stream_gw_system_ui_state(void);
+int stream_gw_system_ui_seen(void);
 
 /* Active streams discovered from voice-state self_stream flags (JSON object).
  * Allocates a NUL-terminated buffer into *out (caller frees with free()) and

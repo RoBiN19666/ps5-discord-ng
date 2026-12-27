@@ -2,6 +2,8 @@
 #include "stream_gw.h"
 #include "stream_native.h"
 #include "stream_pip.h"
+#include "stream_json_util.h"
+#include "http_guard.h"
 #include "stream_view.h"
 #include "stream_log.h"
 #include "update_check.h"
@@ -10,13 +12,16 @@
 #include "web_watch.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <time.h>
@@ -24,6 +29,9 @@
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+
+#define HTTP_MAX_CLIENTS 64
+static atomic_int g_http_clients;
 
 static const char *state_str(stream_state_t s) {
     switch (s) {
@@ -47,8 +55,10 @@ static volatile int g_pip_full = 0;
 static int g_pip_enabled = 1;
 static int g_stream_volume = 80;
 static int g_stream_muted = 0;
+static pthread_mutex_t g_cfg_mtx = PTHREAD_MUTEX_INITIALIZER;
 
-static void ov_load_cfg(void) {
+/* Must be called with g_cfg_mtx held. */
+static void ov_load_cfg_locked(void) {
     if (g_ov_loaded) return;
     g_ov_loaded = 1;
     FILE *fp = fopen("/data/discord-ng/overlay.cfg", "r");
@@ -85,7 +95,14 @@ static void ov_load_cfg(void) {
     fclose(fp);
 }
 
-static void ov_save_cfg(void) {
+static void ov_load_cfg(void) {
+    pthread_mutex_lock(&g_cfg_mtx);
+    ov_load_cfg_locked();
+    pthread_mutex_unlock(&g_cfg_mtx);
+}
+
+/* Must be called with g_cfg_mtx held. */
+static void ov_save_cfg_locked(void) {
     FILE *fp = fopen("/data/discord-ng/overlay.cfg", "w");
     if (!fp) return;
     fprintf(fp, "%d %d %s %d %s %s %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
@@ -94,23 +111,35 @@ static void ov_save_cfg(void) {
 }
 
 int stream_http_stream_volume(void) {
-    ov_load_cfg();
-    return g_stream_volume;
+    pthread_mutex_lock(&g_cfg_mtx);
+    ov_load_cfg_locked();
+    int v = g_stream_volume;
+    pthread_mutex_unlock(&g_cfg_mtx);
+    return v;
 }
 
 int stream_http_stream_muted(void) {
-    ov_load_cfg();
-    return g_stream_muted;
+    pthread_mutex_lock(&g_cfg_mtx);
+    ov_load_cfg_locked();
+    int v = g_stream_muted;
+    pthread_mutex_unlock(&g_cfg_mtx);
+    return v;
 }
 
 int stream_http_pip_full(void) {
-    ov_load_cfg();
-    return g_pip_full;
+    pthread_mutex_lock(&g_cfg_mtx);
+    ov_load_cfg_locked();
+    int v = g_pip_full;
+    pthread_mutex_unlock(&g_cfg_mtx);
+    return v;
 }
 
 int stream_http_pip_enabled(void) {
-    ov_load_cfg();
-    return g_pip_enabled;
+    pthread_mutex_lock(&g_cfg_mtx);
+    ov_load_cfg_locked();
+    int v = g_pip_enabled;
+    pthread_mutex_unlock(&g_cfg_mtx);
+    return v;
 }
 
 #define HOME_STREAM_CFG "/data/discord-ng/home_stream.cfg"
@@ -163,8 +192,11 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
     const char *reason = "Bad Request";
     if (code == 200) reason = "OK";
     else if (code == 204) reason = "No Content";
+    else if (code == 403) reason = "Forbidden";
     else if (code == 404) reason = "Not Found";
+    else if (code == 405) reason = "Method Not Allowed";
     else if (code == 409) reason = "Conflict";
+    else if (code == 429) reason = "Too Many Requests";
     else if (code == 500) reason = "Internal Server Error";
     else if (code == 503) reason = "Service Unavailable";
     char hdr[320];
@@ -173,8 +205,9 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "Cache-Control: no-store\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Content-Security-Policy: frame-ancestors 'none'\r\n"
         "Connection: close\r\n\r\n",
         code, reason, ctype, blen);
     if (hlen > 0) {
@@ -182,6 +215,14 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
         if (!http_send_all(fd, hdr, (size_t)hlen)) return;
     }
     if (blen > 0) http_send_all(fd, body, blen);
+}
+
+/* Never pass snprintf's would-have-written length straight to send_http():
+ * once a format grows, that would read past the stack buffer. */
+static void send_json_snprintf(int fd, int code, const char *buf, size_t cap, int n) {
+    if (n < 0) n = 0;
+    if ((size_t)n >= cap) n = (int)cap - 1;
+    send_http(fd, code, "application/json", buf, (size_t)n);
 }
 
 static int g_preset_idx = 3; /* default: 3 = 1080p60 */
@@ -262,6 +303,74 @@ static void parse_qstr(const char *path, const char *key, char *out, size_t cap)
     out[n] = '\0';
 }
 
+static int valid_discord_id(const char *s, size_t min_len, size_t max_len) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n < min_len || n > max_len) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!isdigit((unsigned char)s[i])) return 0;
+    return 1;
+}
+
+/* No LAN password is required (the UI is meant to be usable from a phone on
+ * the same network), so this is a CSRF/Origin gate rather than authentication:
+ *  - the Host header must name the console IP;
+ *  - state-changing requests need X-DNG-CSRF: 1. A browser cannot add that
+ *    header cross-origin because the server sends no CORS grants;
+ *  - the native ShellUI fetches loopback without an Origin/Referer, so that
+ *    trusted local path remains usable.
+ * A LAN tool can still speak the API directly; that is an accepted trade-off
+ * of not requiring a password. */
+static int http_request_guard(int fd, const char *req, const char *method, const char *path) {
+    const char *head = strstr(req, "\r\n\r\n");
+    if (!head) {
+        send_http(fd, 400, "application/json", "{\"ok\":false}", 12);
+        return -1;
+    }
+    char host[128];
+    if (!header_value(req, head, "Host", host, sizeof(host))) {
+        send_http(fd, 400, "text/plain", "Missing Host header.\n", 21);
+        return -1;
+    }
+    if (!host_is_local(fd, host)) {
+        slog("[http] rejected Host=%s (open the panel by the console IP)\n", host);
+        static const char host_msg[] =
+            "Open this page using the console's IP address, e.g. http://192.168.x.x:8099/.\n";
+        send_http(fd, 403, "text/plain",
+                  host_msg, sizeof(host_msg) - 1);
+        return -1;
+    }
+
+    int unsafe = strcmp(method, "GET") != 0 &&
+                 strcmp(method, "HEAD") != 0 &&
+                 strcmp(method, "OPTIONS") != 0;
+    /* These GETs reserve the single viewer slot and can be launched by a
+     * cross-origin <video>/<img>; the real MSE viewer always sends the header
+     * through its fetch wrapper. */
+    if (strcmp(path, "/api/watch/video.m4s") == 0 ||
+        strcmp(path, "/api/watch/audio.m4s") == 0)
+        unsafe = 1;
+    if (unsafe) {
+        char val[16];
+        int ok = header_value(req, head, "X-DNG-CSRF", val, sizeof(val)) &&
+                 strcmp(val, "1") == 0;
+        if (!ok) {
+            char ignored[8];
+            int has_origin = header_value(req, head, "Origin", ignored, sizeof(ignored));
+            int has_referer = header_value(req, head, "Referer", ignored, sizeof(ignored));
+            int has_fetch = header_value(req, head, "Sec-Fetch-Site", ignored, sizeof(ignored));
+            if (!(peer_is_loopback(fd) && !has_origin && !has_referer && !has_fetch)) {
+                slog("[http] rejected %s without CSRF header origin=%d referer=%d fetch=%d\n",
+                     method, has_origin, has_referer, has_fetch);
+                send_http(fd, 403, "application/json",
+                          "{\"ok\":false,\"error\":\"csrf_required\"}", 36);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 static stream_http_logout_fn g_logout_fn;
 static stream_http_logout_fn g_reload_ui_fn;
 
@@ -285,6 +394,11 @@ static void handle_client(int cfd) {
 
     char method[16] = {0}, path[256] = {0};
     sscanf(req, "%15s %255s", method, path);
+
+    if (http_request_guard(cfd, req, method, path) != 0) {
+        close(cfd);
+        return;
+    }
 
     /* The browser PiP relay uploads a whole JPEG body, unlike the other
      * small control requests. Read Content-Length bytes before routing. */
@@ -353,7 +467,9 @@ static void handle_client(int cfd) {
                     "Content-Type: text/plain; charset=utf-8\r\n"
                     "Content-Disposition: attachment; filename=\"%s\"\r\n"
                     "Content-Length: %zu\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
+                    "X-Content-Type-Options: nosniff\r\n"
+                    "X-Frame-Options: DENY\r\n"
+                    "Content-Security-Policy: frame-ancestors 'none'\r\n"
                     "Connection: close\r\n\r\n", fname, got);
                 send(cfd, hdr, (size_t)hlen, MSG_NOSIGNAL);
                 size_t sent = 0;
@@ -391,6 +507,9 @@ static void handle_client(int cfd) {
         for (char *p = err; *p; p++) {
             if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) *p = ' ';
         }
+        if (rc != -2)
+            slog("[http] watch start key=%s rc=%d%s%s\n", key, rc,
+                 rc ? " error=" : "", rc ? err : "");
         char resp[400];
         int rlen;
         if (rc == 0) {
@@ -402,8 +521,8 @@ static void handle_client(int cfd) {
             rlen = snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}",
                             err[0] ? err : "Could not start watching");
         }
-        send_http(cfd, rc == 0 ? 200 : (rc == -2 ? 409 : 400), "application/json",
-                  resp, (size_t)rlen);
+        send_json_snprintf(cfd, rc == 0 ? 200 : (rc == -2 ? 409 : 400),
+                           resp, sizeof(resp), rlen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/watch/stop") == 0) {
         stream_view_stop_watch(0);
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
@@ -428,9 +547,16 @@ static void handle_client(int cfd) {
     } else if (strncmp(path, "/api/pip", 8) == 0 &&
                (path[8] == '\0' || path[8] == '?')) {
         if (qparam_value(path, "meta")) {
-            char meta[32];
-            int mlen = snprintf(meta, sizeof(meta), "{\"seq\":%u}", stream_pip_seq());
-            if (mlen > 0) send_http(cfd, 200, "application/json", meta, (size_t)mlen);
+            char meta[128];
+            int sysui = stream_gw_system_ui_state();
+            int seen = stream_gw_system_ui_seen();
+            int mlen = snprintf(meta, sizeof(meta),
+                                "{\"seq\":%u,\"system_ui\":%s,\"system_ui_known\":%s,"
+                                "\"system_ui_seen\":%s}",
+                                stream_pip_seq(), sysui == 1 ? "true" : "false",
+                                sysui >= 0 ? "true" : "false",
+                                seen ? "true" : "false");
+            if (mlen > 0) send_json_snprintf(cfd, 200, meta, sizeof(meta), mlen);
             else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
         } else {
             char *pbuf = NULL;
@@ -455,7 +581,7 @@ static void handle_client(int cfd) {
             uint64_t now = (uint64_t)its.tv_sec * 1000ULL + (uint64_t)(its.tv_nsec / 1000000ULL);
             if (!img_t0) img_t0 = now;
             img_count++;
-            if ((img_count % 120ULL) == 0 && now > img_t0) {
+            if ((img_count % 60ULL) == 0 && now > img_t0) {
                 slog("[pip] HTTP JPEG frames=%llu avg_fps=%.1f\n", img_count,
                      (double)img_count * 1000.0 / (double)(now - img_t0));
             }
@@ -473,7 +599,20 @@ static void handle_client(int cfd) {
         update_info_t ui;
         stream_gw_get_status(&st);
         update_check_get(&ui);
-        char json_buf[2048];
+        char e_user[384], e_uid[192], e_guild[192], e_chan[192];
+        char e_gtid[96], e_title[768], e_err[768];
+        char e_lv[192], e_lt[192], e_url[960];
+        json_escape(st.username, e_user, sizeof(e_user));
+        json_escape(st.user_id, e_uid, sizeof(e_uid));
+        json_escape(st.guild_id, e_guild, sizeof(e_guild));
+        json_escape(st.channel_id, e_chan, sizeof(e_chan));
+        json_escape(st.game_title_id, e_gtid, sizeof(e_gtid));
+        json_escape(st.game_title, e_title, sizeof(e_title));
+        json_escape(st.last_error, e_err, sizeof(e_err));
+        json_escape(ui.latest_version, e_lv, sizeof(e_lv));
+        json_escape(ui.latest_tag, e_lt, sizeof(e_lt));
+        json_escape(ui.release_url, e_url, sizeof(e_url));
+        char json_buf[8192];
         int jlen = snprintf(json_buf, sizeof(json_buf),
             "{\"version\":\"%s\",\"gw_connected\":%s,\"username\":\"%s\",\"user_id\":\"%s\","
             "\"guild_id\":\"%s\",\"channel_id\":\"%s\",\"in_voice\":%s,"
@@ -485,10 +624,10 @@ static void handle_client(int cfd) {
             "\"audio_packets\":%llu,\"audio_bytes\":%llu,"
             "\"live_video_kbps\":%u,\"live_fps\":%u,\"vc_bridge_ready\":%s,\"home_stream\":%s,\"voice_clips\":%s,"
             "\"update_available\":%s,\"latest_version\":\"%s\",\"latest_tag\":\"%s\",\"update_url\":\"%s\"}",
-            DNG_VERSION_FULL, st.gw_connected ? "true" : "false", st.username, st.user_id,
-            st.guild_id, st.channel_id, st.in_voice ? "true" : "false",
-            st.game_title_id, st.game_title,
-            state_str(st.state), st.paused ? "true" : "false", g_preset_idx, st.last_error,
+            DNG_VERSION_FULL, st.gw_connected ? "true" : "false", e_user, e_uid,
+            e_guild, e_chan, st.in_voice ? "true" : "false",
+            e_gtid, e_title,
+            state_str(st.state), st.paused ? "true" : "false", g_preset_idx, e_err,
             st.width, st.height, st.fps, st.bitrate,
             (unsigned)st.dave_version, st.viewer_count,
             (unsigned long long)st.video_frames,
@@ -500,9 +639,9 @@ static void handle_client(int cfd) {
             stream_gw_get_home_stream() ? "true" : "false",
             stream_gw_get_voice_clips() ? "true" : "false",
             ui.update_available ? "true" : "false",
-            ui.latest_version, ui.latest_tag, ui.release_url);
-        send_http(cfd, 200, "application/json", json_buf, (size_t)jlen);
-    } else if (strncmp(path, "/api/toggle", 11) == 0) {
+            e_lv, e_lt, e_url);
+        send_json_snprintf(cfd, 200, json_buf, sizeof(json_buf), jlen);
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/toggle", 11) == 0) {
         stream_status_t st;
         stream_gw_get_status(&st);
         if (st.state == STREAM_STATE_LIVE || st.state == STREAM_STATE_CONNECTING) {
@@ -525,15 +664,15 @@ static void handle_client(int cfd) {
         home_stream_save_cfg(on);
         char resp[48];
         int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"home_stream\":%s}", on ? "true" : "false");
-        send_http(cfd, 200, "application/json", resp, (size_t)rlen);
+        send_json_snprintf(cfd, 200, resp, sizeof(resp), rlen);
     } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/voice_clips?", 17) == 0) {
         int on = parse_qparam(path, "on", 0) ? 1 : 0;
         stream_gw_set_voice_clips(on);
         voice_clips_save_cfg(on);
         char resp[48];
         int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"voice_clips\":%s}", on ? "true" : "false");
-        send_http(cfd, 200, "application/json", resp, (size_t)rlen);
-    } else if (strncmp(path, "/api/preset", 11) == 0) {
+        send_json_snprintf(cfd, 200, resp, sizeof(resp), rlen);
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/preset", 11) == 0) {
         int p = (int)parse_qparam(path, "i", 99);
         if (p == 99) p = (g_preset_idx + 1) % N_PRESETS;
         if (p >= 0 && p < N_PRESETS) g_preset_idx = p;
@@ -541,15 +680,17 @@ static void handle_client(int cfd) {
         slog("[http] POST %s -> preset=%d\n", path, g_preset_idx);
         char resp[64];
         int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"preset\":%d}", g_preset_idx);
-        send_http(cfd, 200, "application/json", resp, (size_t)rlen);
-    } else if (strncmp(path, "/api/start", 10) == 0) {
+        send_json_snprintf(cfd, 200, resp, sizeof(resp), rlen);
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/start", 10) == 0) {
         uint32_t w   = parse_qparam(path, "w", 1280);
         uint32_t h   = parse_qparam(path, "h", 720);
         uint32_t fps = parse_qparam(path, "fps", 30);
         uint32_t bps = parse_qparam(path, "bps", 5000000);
+        int found = 0;
         for (int i = 0; i < N_PRESETS; i++) {
             if (G_PRESETS[i].w == w && G_PRESETS[i].h == h &&
                 G_PRESETS[i].fps == fps && G_PRESETS[i].bps == bps) {
+                found = 1;
                 if (g_preset_idx != i) {
                     g_preset_idx = i;
                     quality_save_cfg();
@@ -557,15 +698,21 @@ static void handle_client(int cfd) {
                 break;
             }
         }
-        int rc = stream_gw_request_start(w, h, fps, bps);
-        const char *resp = (rc == 0) ? "{\"ok\":true}" : "{\"ok\":false}";
-        send_http(cfd, 200, "application/json", resp, strlen(resp));
-    } else if (strncmp(path, "/api/stop", 9) == 0) {
+        if (!found) {
+            send_http(cfd, 400, "application/json",
+                      "{\"ok\":false,\"error\":\"unsupported_preset\"}", 41);
+        } else {
+            int rc = stream_gw_request_start(w, h, fps, bps);
+            const char *resp = (rc == 0) ? "{\"ok\":true}" : "{\"ok\":false}";
+            send_http(cfd, 200, "application/json", resp, strlen(resp));
+        }
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/stop", 9) == 0) {
         stream_gw_request_stop();
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
     } else if (strncmp(path, "/api/channels", 13) == 0 &&
                (path[13] == '\0' || path[13] == '?')) {
-        if (strstr(path, "refresh=1")) stream_gw_refresh_channels();
+        if (strcmp(method, "POST") == 0 && strstr(path, "refresh=1"))
+            stream_gw_refresh_channels();
         char *cbuf = NULL;
         int clen = stream_gw_get_channels_json_alloc(&cbuf);
         if (clen >= 0 && cbuf) {
@@ -574,33 +721,45 @@ static void handle_client(int cfd) {
             send_http(cfd, 500, "application/json", "{\"guilds\":[]}", 13);
         }
         free(cbuf);
-    } else if (strncmp(path, "/api/vc/join", 12) == 0) {
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/vc/join", 12) == 0) {
         char gid[48], cid[48];
         parse_qstr(path, "guild", gid, sizeof(gid));
         parse_qstr(path, "channel", cid, sizeof(cid));
-        uint32_t seq = stream_gw_request_vc_join(gid, cid);
-        char resp[64];
-        int rlen = snprintf(resp, sizeof(resp), "{\"ok\":%s,\"seq\":%u}", seq ? "true" : "false", seq);
-        send_http(cfd, seq ? 200 : 400, "application/json", resp, (size_t)rlen);
-    } else if (strncmp(path, "/api/vc/leave", 13) == 0) {
+        if ((gid[0] && !valid_discord_id(gid, 1, 24)) || !valid_discord_id(cid, 1, 24)) {
+            send_http(cfd, 400, "application/json",
+                      "{\"ok\":false,\"error\":\"invalid_channel\"}", 38);
+        } else {
+            uint32_t seq = stream_gw_request_vc_join(gid, cid);
+            char resp[64];
+            int rlen = snprintf(resp, sizeof(resp), "{\"ok\":%s,\"seq\":%u}",
+                                seq ? "true" : "false", seq);
+            send_json_snprintf(cfd, seq ? 200 : 400, resp, sizeof(resp), rlen);
+        }
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/vc/leave", 13) == 0) {
         uint32_t seq = stream_gw_request_vc_leave();
         char resp[64];
         int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"seq\":%u}", seq);
-        send_http(cfd, 200, "application/json", resp, (size_t)rlen);
+        send_json_snprintf(cfd, 200, resp, sizeof(resp), rlen);
     } else if (strcmp(path, "/api/vc_cmd") == 0) {
         char jbuf[256];
         int jlen = stream_gw_get_vc_cmd_json(jbuf, sizeof(jbuf));
         if (jlen >= 0) send_http(cfd, 200, "application/json", jbuf, (size_t)jlen);
         else send_http(cfd, 200, "application/json", "{\"seq\":0,\"action\":\"\"}", 21);
-    } else if (strncmp(path, "/api/vc_cmd/ack", 15) == 0) {
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/vc_cmd/ack", 15) == 0) {
         uint32_t seq = parse_qparam(path, "seq", 0);
         int ok = (int)parse_qparam(path, "ok", 1);
         char err[96];
         parse_qstr(path, "err", err, sizeof(err));
+        for (char *p = err; *p; p++)
+            if ((unsigned char)*p < 0x20 || *p == 0x7f) *p = ' ';
         stream_gw_ack_vc_cmd(seq, ok, err);
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
     } else if (strncmp(path, "/api/overlay", 12) == 0 && (path[12] == '\0' || path[12] == '?')) {
-        ov_load_cfg();
+        int snap_enabled, snap_show_self, snap_chat, snap_pip_enabled;
+        int snap_volume, snap_muted;
+        char snap_pos[16], snap_pip_pos[16], snap_pip_size[16];
+        pthread_mutex_lock(&g_cfg_mtx);
+        ov_load_cfg_locked();
         if (strcmp(method, "POST") == 0 && path[12] == '?') {
             if (qparam_value(path, "enabled")) g_ov_enabled = parse_qparam(path, "enabled", 1) ? 1 : 0;
             if (qparam_value(path, "self"))    g_ov_show_self = parse_qparam(path, "self", 1) ? 1 : 0;
@@ -636,17 +795,29 @@ static void handle_client(int cfd) {
             if (qparam_value(path, "muted")) {
                 g_stream_muted = parse_qparam(path, "muted", 0) ? 1 : 0;
             }
-            ov_save_cfg();
+            ov_save_cfg_locked();
         }
+        snap_enabled = g_ov_enabled;
+        snap_show_self = g_ov_show_self;
+        snap_chat = g_ov_chat;
+        snap_pip_enabled = g_pip_enabled;
+        snap_volume = g_stream_volume;
+        snap_muted = g_stream_muted;
+        snprintf(snap_pos, sizeof(snap_pos), "%s", g_ov_pos);
+        snprintf(snap_pip_pos, sizeof(snap_pip_pos), "%s", g_pip_pos);
+        snprintf(snap_pip_size, sizeof(snap_pip_size), "%s", g_pip_size);
+        pthread_mutex_unlock(&g_cfg_mtx);
+
         stream_status_t st;
         stream_gw_get_status(&st);
         int in_game = (st.game_title_id[0] != '\0');
         int ov_sup = (access("/system_ex/rnps/apps/NPXS40297/manifest.json", F_OK) == 0);
         char msgs[2048] = "[]";
-        if (g_ov_chat) stream_gw_get_chat_toasts_json(msgs, sizeof(msgs));
+        if (snap_chat) stream_gw_get_chat_toasts_json(msgs, sizeof(msgs));
         char *live = NULL;
         stream_gw_get_live_names_json_alloc(&live);
         const char *live_json = live ? live : "[]";
+        int sysui = stream_gw_system_ui_state();
         char resp[4096];
         int rlen = snprintf(resp, sizeof(resp),
             "{\"supported\":%s,\"enabled\":%s,\"pos\":\"%s\",\"show_self\":%s,\"chat_toasts\":%s,"
@@ -654,21 +825,25 @@ static void handle_client(int cfd) {
             "\"stream_state\":\"%s\",\"stream_paused\":%s,\"viewer_count\":%u,\"messages\":%s,\"live\":%s,"
             "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\","
             "\"volume\":%d,\"muted\":%s,\"native_available\":%s,\"native_pip\":%s,"
-            "\"native_audio\":%s,\"focus_seq\":%u,\"focus_app\":%u,\"game_app\":%u}",
+            "\"native_audio\":%s,\"focus_seq\":%u,\"focus_app\":%u,\"game_app\":%u,"
+            "\"system_ui\":%s,\"system_ui_known\":%s,\"system_ui_seen\":%s}",
             ov_sup ? "true" : "false",
-            g_ov_enabled ? "true" : "false", g_ov_pos,
-            g_ov_show_self ? "true" : "false", g_ov_chat ? "true" : "false",
+            snap_enabled ? "true" : "false", snap_pos,
+            snap_show_self ? "true" : "false", snap_chat ? "true" : "false",
             in_game ? "true" : "false",
             state_str(st.state), st.paused ? "true" : "false", st.viewer_count, msgs, live_json,
-            stream_pip_is_fresh() ? "true" : "false", g_pip_enabled ? "true" : "false",
-            g_pip_pos, g_pip_size, g_stream_volume, g_stream_muted ? "true" : "false",
+            stream_pip_is_fresh() ? "true" : "false", snap_pip_enabled ? "true" : "false",
+            snap_pip_pos, snap_pip_size, snap_volume, snap_muted ? "true" : "false",
             stream_native_available() ? "true" : "false",
             stream_pip_native_active() ? "true" : "false",
             stream_native_audio_active() ? "true" : "false",
             stream_gw_controller_focus_seq(), stream_gw_controller_focus_app(),
-            stream_gw_game_app_id());
+            stream_gw_game_app_id(),
+            sysui == 1 ? "true" : "false",
+            sysui >= 0 ? "true" : "false",
+            stream_gw_system_ui_seen() ? "true" : "false");
         free(live);
-        send_http(cfd, 200, "application/json", resp, (size_t)rlen);
+        send_json_snprintf(cfd, 200, resp, sizeof(resp), rlen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/reload_shellui") == 0) {
         char msg[256] = "Reload is not available.";
         int ok = 0;
@@ -681,7 +856,7 @@ static void handle_client(int cfd) {
         char resp[320];
         int rlen = snprintf(resp, sizeof(resp), "{\"ok\":%s,\"message\":\"%s\"}",
                             ok ? "true" : "false", msg);
-        send_http(cfd, ok ? 200 : 400, "application/json", resp, (size_t)rlen);
+        send_json_snprintf(cfd, ok ? 200 : 400, resp, sizeof(resp), rlen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/logout") == 0) {
         /* The custom header makes browsers preflight cross-site requests, which this
          * server never approves, so another web page can't sign the user out. */
@@ -694,7 +869,7 @@ static void handle_client(int cfd) {
         }
         for (char *p = msg; *p; p++) if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) *p = ' ';
         int rlen = snprintf(resp, sizeof(resp), "{\"ok\":%s,\"message\":\"%s\"}", ok ? "true" : "false", msg);
-        send_http(cfd, ok ? 200 : 400, "application/json", resp, (size_t)rlen);
+        send_json_snprintf(cfd, ok ? 200 : 400, resp, sizeof(resp), rlen);
     } else {
         send_http(cfd, 404, "text/plain", "Not Found", 9);
     }
@@ -709,6 +884,7 @@ static void *http_conn_thread(void *arg) {
     int fd = ((struct http_conn_arg *)arg)->fd;
     free(arg);
     handle_client(fd);
+    atomic_fetch_sub(&g_http_clients, 1);
     return NULL;
 }
 
@@ -753,6 +929,7 @@ int stream_http_run(uint16_t port, volatile int *stop_flag) {
     }
     slog("[http] Go Live Web UI listening on http://0.0.0.0:%u/\n", (unsigned)port);
     quality_load_cfg();
+    ov_load_cfg();
     home_stream_load_cfg();
     voice_clips_load_cfg();
 
@@ -776,6 +953,11 @@ int stream_http_run(uint16_t port, volatile int *stop_flag) {
             err = errno;
             if (cfd >= 0) {
                 accept_fails = 0;
+                if (atomic_load(&g_http_clients) >= HTTP_MAX_CLIENTS) {
+                    close(cfd);
+                    continue;
+                }
+                atomic_fetch_add(&g_http_clients, 1);
                 struct http_conn_arg *a = (struct http_conn_arg *)malloc(sizeof(*a));
                 if (a) {
                     a->fd = cfd;
@@ -785,9 +967,11 @@ int stream_http_run(uint16_t port, volatile int *stop_flag) {
                     } else {
                         free(a);
                         handle_client(cfd);
+                        atomic_fetch_sub(&g_http_clients, 1);
                     }
                 } else {
                     handle_client(cfd);
+                    atomic_fetch_sub(&g_http_clients, 1);
                 }
             } else if (err != EINTR && err != EAGAIN && err != EWOULDBLOCK) {
                 broken = (++accept_fails >= 5);

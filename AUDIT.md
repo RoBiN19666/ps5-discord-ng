@@ -1,10 +1,248 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
-Дата: 27.12.2026  
-База: `90978b2` + незакоммиченные изменения; версия `26.12.27o`.
+Дата: 27.12.2026
+База: `90978b2` + незакоммиченные изменения; версия `26.12.27q`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 27q: полное закрытие находок независимого аудита (кроме намеренно открытого LAN-доступа)
+
+Владелец форка потребовал **не вводить пароль для LAN**. Поэтому F1 закрыт
+максимально возможно без аутентификации: убраны CORS-гранты, добавлены Host/CSRF
+барьеры и лимиты, но прямой LAN-клиент по-прежнему может управлять API, если
+подставит заголовок. Это осознанно принятый риск; панель рассчитана на доверенную
+домашнюю сеть. Пароль не запрашивается.
+
+### F1 — CORS, CSRF, Host и лимиты API
+
+- Удалён wildcard `Access-Control-Allow-Origin` из всех ответов, включая
+  media-handler (`stream_view.cpp`). Чужая веб-страница больше не может читать
+  API/медиа через CORS.
+- Добавлена проверка `Host`: принимаются IP-адрес самого консольного сокета и
+  `localhost`; произвольные публичные имена отклоняются (защита от DNS
+  rebinding). Поэтому панель нужно открывать по `http://<ps5-ip>:8099/`, а не по
+  произвольному hostname.
+- Все изменяющие запросы требуют `X-DNG-CSRF: 1`; браузерные страницы и native
+  prelude добавляют его через локальную обёртку `fetch`. `sendBeacon` в viewer
+  заменён на `fetch(..., keepalive:true)`, чтобы заголовок тоже уходил.
+- То же Host/CSRF-правило применено к setup-серверу (`setup_http.c`) и
+  `web/setup.html`; внешний hCaptcha-скрипт при этом не перехватывается.
+  В ответы добавлены `X-Frame-Options: DENY` и
+  `Content-Security-Policy: frame-ancestors 'none'` (защита от clickjacking),
+  а stateful media GET `/api/watch/video.m4s` и `/api/watch/audio.m4s` требуют
+  CSRF-заголовок (реальный MSE-viewer его уже отправляет).
+- Мутации переведены на POST: `/api/toggle`, `/api/preset`, `/api/start`,
+  `/api/stop`, `/api/vc/join`, `/api/vc/leave`, `/api/vc_cmd/ack`; refresh
+  каналов выполняется только POST-запросом. Native loopback-запрос без
+  Origin/Referer/Sec-Fetch-Site остаётся разрешён как запасной путь.
+- `/api/start` принимает только комбинации из `G_PRESETS`; Discord ID в
+  `/api/vc/join` проверяются по цифрам; `/api/pip/upload` дополнительно проверяет
+  JPEG SOF-размеры (до 4096×4096 и 16 Мпикс).
+- Одновременно обрабатывается не более 64 HTTP-соединений (раньше — поток на
+  каждое соединение без лимита). `/api/channels?refresh=1` имеет 15-секундный
+  cooldown. `err` в `/api/vc_cmd/ack` очищается от управляющих символов.
+- Все `snprintf`-ответы с динамической длиной проходят через
+  `send_json_snprintf()` и ограничиваются `size-1`.
+
+### F2 — WebSocket/upstream
+
+- Портированы upstream-исправления `stream_ws.c`: лимит сообщения 64 МБ (с
+  проверкой суммы фрагментов), чтение close-кадра даже при одновременном
+  `POLLIN|POLLHUP`, безопасная сборка и понятные `[ws] receive failed` логи.
+- В main gateway добавлен `bad_alloc`-safe разбор JSON и логи `HELLO/READY`.
+- Портировано логирование состояния собственного Discord-клиента PS5
+  (`ShellUI Discord client: ...`) из `5c39872`.
+- Добавлены `DEPENDENCIES.md`, `THIRD_PARTY_LICENSES.txt`, `licenses/GPL-3.0.txt`,
+  pinned-версии в `probes/build_dave_test.sh`, упоминание `DAVE_PREFIX`.
+- Полный `git merge origin/main` **не выполнялся**: чтобы не менять локальные
+  пресеты/версию и не создавать конфликтный merge поверх незакоммиченной работы.
+  Функциональные изменения из перечисленных в аудите коммитов портированы; ветка
+  по истории всё ещё отстаёт.
+
+### F3 — токен-гейт ShellUI
+
+- Убран spin на 20 000 000 000 тактов. В контекст ShellUI добавлены
+  `gw_phase`, `native_priority`, `sleep_fn` (offset 0x1b0/0x1b4/0x1b8; проверено
+  `_Static_assert`).
+- Протокол: payload сообщает phase 1 (connecting), 2 (IDENTIFY отправлен), 3
+  (READY). Если native просит токен на phase 1, он получает его сразу, а payload
+  ждёт native READY (до 6 с, в фоновом потоке). Если native просит на phase 2/3,
+  он ждёт READY payload через `sceKernelUsleep`, максимум 5 с; при отсутствии
+  резолва остаётся `pause`-fallback. Владение IDENTIFY выставляется атомарно:
+  payload останавливает ShellUI через ptrace, читает `native_priority` и только
+  при нуле пишет phase 2; cave после публикации `native_priority` перечитывает
+  phase и уступает, если payload уже claimed. `gw_ready` сбрасывается при
+  reconnect, а успешный RESUMED также выставляет READY/phase 3.
+  Остаточный компромисс: по истечении 5 с ожидания native всё-таки получает
+  токен (без пустого credential); при очень медленном READY теоретически
+  возможен второй IDENTIFY, что нужно проверить на консоли.
+- `sceKernelUsleep` резолвится в SceShellUI по NID `1jfXLRVzisc` (libkernel,
+  fallback libkernel_sys). Лог: `ShellUI token gate armed...`.
+- В main добавлено чтение состояния native-клиента для ожидания и логи
+  `[gw] native Discord gateway status=...`, `[gw] native client requested the
+  token first...`.
+- Для измерения стоимости ожидания cave ведёт `gw_wait_calls`,
+  `gw_wait_timeouts`, `gw_wait_last_ms`; при изменении main пишет
+  `ShellUI token-gate waits: calls=... timeouts=... last_sleep_iters=...`.
+
+### F4 — 4004
+
+- `4004` больше не удаляет vault/token. Gateway проверяет токен через REST
+  `/api/v9/users/@me`: 200 — конфликт сессий, backoff и retry; 401/403 —
+  подтверждённый недействительный токен, только тогда открывается setup.
+  Неопределённый результат (сеть/5xx) тоже не удаляет вход.
+- `REAUTH_PATH` больше не является основанием для удаления сохранённого входа.
+  Setup после подтверждённого invalid token остаётся автоматическим.
+
+### F5/F6 — media
+
+- F5 (гонка `stream_view_start_watch`) закрыта ещё в 27p.
+- В `VideoRx` добавлены: NAL ≤ 4 МБ, AU ≤ 16 МБ, ≤ 512 NAL на кадр, 1.5 с без
+  marker, сброс с `need_keyframe`; rate-limit RTP 8000 pkt/s. Ошибки
+  `std::bad_alloc` ловятся в сборщике кадров, SPS/PPS, AU/audio-буферах, MP4- и
+  media-очередях. В native-feed добавлены такие же защиты для очередей AU/audio.
+- Если **Stream PiP Off**, payload не передаёт H.264 в native-декодер; браузер
+  декодирует в своём sandbox. Это штатный способ смотреть недоверенные стримы.
+  При PiP On Edge264 по-прежнему работает в процессе payload; process-isolation
+  и fuzz Edge264 не делались (остаточный риск).
+
+### F7–F11
+
+- **F7:** зависимости/лицензии/версии задокументированы; Edge264 и stb добавлены
+  в `DEPENDENCIES.md`/`THIRD_PARTY_LICENSES.txt`/README; CI проверяет
+  `SOURCE_COMMIT.txt` и лицензии.
+- **F8:** в MP4-буфер добавлен sticky `failed`; ошибки проверяются в
+  `finish_init`, `write_moof`, `finish_fragment`, `buf_patch_u32`, `box_end`.
+  Тест с инъекцией `realloc` в каждом вызове: `mp4 oom self-test ok`.
+- **F9:** `/api/status` экранирует все строки через bounded `json_escape`,
+  `last_error` из `vc_cmd/ack` санитизируется, динамические ответы ограничены.
+- **F10:** overlay/PiP/volume-настройки защищены одним mutex; загрузка и снимок
+  ответа выполняются под ним.
+- **F11:** X-бит очищается при `X=1` независимо от длины extension; RTP-self-test
+  дополнен кейсом `ext=0`: `rtp self-test ok`.
+
+### F12 — тесты/CI
+
+- Добавлен `.github/workflows/host-checks.yml`: embedded-JS (`node --check` для
+  panel/watch/setup), JSON escape, HTTP Host/header guard, provenance,
+  MP4 OOM/valid, RTP + discovery с BoringSSL.
+- Постоянный скрипт `scripts/check_js.mjs`; `probes/run_mp4_tests.sh`;
+  `probes/mp4_oom_selftest.c`; `probes/json_escape_selftest.c`; zero-length
+  extension case в `probes/rtp_selftest.c`.
+- **Осталось:** fuzz депакетизатора/Edge264, end-to-end DAVE-тест, HTTP/live-тест
+  конкурентного `watch/start` и проверка на реальной PS5.
+
+### Проверено на хосте (27q)
+
+- `bash src/build_payload.sh` → `OK -> out/ps5-discord-ng.elf (7295816 bytes)`
+  (`out/build-27q.log`), version string `26.12.27q`; предупреждения — только
+  штатные `ld.lld: cannot find entry symbol _start` cave-объектов.
+- `node scripts/check_js.mjs` → `PRELUDE_AC` 14821 Б, `PRELUDE_OV` 15652 Б,
+  `panel` 16975 Б, `watch` 22080 Б, `setup` 4201 Б — все OK.
+- `json escape self-test ok`.
+- `http guard self-test ok` (Host/loopback/header parsing).
+- `rtp self-test ok` (включая zero-length extension) и
+  `rtp discovery self-test ok`.
+- `mp4 oom self-test ok`; `mp4_selftest` — H.264/Opus fMP4, `ffprobe` видит
+  `mov/mp4`, 2.000/2.020 с.
+
+### Обязательно проверить на PS5
+
+1. Полный reboot перед запуском 27q. Проверить, что панель открывается по IP,
+   native UI (кнопки Go Live/Watch/Overlay) работает без CORS-запросов, а
+   браузерный viewer воспроизводит видео/звук.
+2. Быстро открыть Game Base после запуска payload: в логе должны быть
+   `[gw] native client requested the token first...`/`native Discord gateway
+   status=...` и не должно быть многократных 4004/зависаний. Если native-гейт
+   сломан, снять лог с `get_token`/`[gw]`.
+3. Сценарий с `4004` проверить без потери входа: vault должен остаться до
+   успешного нового QR-входа.
+4. Full Screen + PS/Game Base — регрессия 27p; `[ui] system UI overlaid=1/0`.
+5. Watch из меню и из браузера, Stop, повторный watch, PiP; при `Stream PiP Off`
+   убедиться, что native-декодер не рисует PiP, а браузерный viewer работает.
+
+Остаточные ограничения: LAN-API без пароля (по требованию), Edge264 в процессе
+payload при PiP On, неполный git merge upstream, fuzz/DAVE/HTTP live-тесты.
+
+## 27p: системный UI поверх Full Screen, остановка watch и живучесть PiP
+
+Лог `discord-ng (19).log` снят с `26.12.27o (5399be9)`. Watch был запущен
+из меню PS5 (`native_audio=1`) в групповом звонке; на момент запуска payload
+не видел игры (`presence active game: (none)`), а фокус оставался на системном
+приложении. За сеанс 1012–1049 с:
+
+- **не было ни одного `LncStateUpdated`/`controller focus`**, кроме событий
+  запуска системы до 970.967; значит, скрытие Full Screen по смене appId
+  принципиально не могло сработать в этом сценарии;
+- сервер отдал только первый JPEG PiP (`[pip] serving first JPEG over HTTP`);
+  счётчика `HTTP JPEG frames=120` не появилось, хотя видео шло 36+ секунд.
+  Это совместимо с тем, что RNPS `Image` не вызвал `onLoad` (тогда новый кадр
+  остаётся в `pending`, а активным остаётся первый) или что meta-опрос
+  застрял. В старом коде `fetch(PIP_API+'?meta=1').then(r=>r.json()).then(...)`
+  не имел обработчика ошибки `.json()`: одно исключение оставляло `busy=true`
+  навсегда;
+- `apkts=0` на всём сеансе: звук в этом подключении не приходил. Это отдельный
+  вопрос к каналу аудио stream-RTC; в 27p не менялся.
+
+Что изменено:
+
+- **Системный UI определяется через `sceSystemServiceGetStatus`**
+  (`presence_system_ui_overlaid()` в `src/presence.c`): NID
+  `rPo6tV8D9bM`, байт `isSystemUiOverlaid` по смещению +4. Состояние читается
+  и кешируется в `stream_gw` каждые 100 мс, сбрасывается в -1 при отсутствии
+  свежего опроса. В `/api/overlay` и `/api/pip?meta=1` добавлены
+  `system_ui`, `system_ui_known`, `system_ui_seen`.
+- **Full Screen скрывается, пока system UI наложен**, и не показывается до
+  первого подтверждённого `system_ui=1` в этом запуске payload. Если статус
+  недоступен/не подтверждён, native Full Screen безопасно деградирует в
+  **Large PiP**, а не закрывает экран. При видимом Full Screen сверху слева
+  рисуется подсказка `PS button: Game Base / Stop`. Логика скрытия по
+  `focus_seq/focus_app` из 27o удалена как нерабочая на Home/звонке.
+- **PiP-транспорт:** meta-опрос теперь ловит ошибки `.json()` и снимает
+  `busy`; добавлен таймаут 350 мс на загрузку слота кадра (если `onLoad` не
+  пришёл, кадр всё равно активируется, и следующий `pending` уходит на
+  загрузку). Порог `[pip] HTTP JPEG frames=` снижен с 120 до 60, чтобы лог
+  показывал, обновляется ли картинка.
+- **Остановка:** в веб-панели в карточке **Watch streams** появились строка
+  состояния и кнопка **Stop watching**; в браузерном плеере — кнопка **Stop**.
+  Обе используют `POST /api/watch/stop`; серверный `/api/watch/stop` уже был.
+- **Гонка старта watch:** `stream_view_start_watch()` теперь сериализована
+  отдельным mutex `g_start_mtx`; два одновременных `/api/watch/start` больше
+  не могут перезаписать состояние друг друга.
+- **Диагностика:** в лог пишутся `[ui] system UI overlaid=1/0` при смене,
+  `[ui] system UI status unavailable` при ошибке, а также
+  `[http] watch start key=... rc=...` для неуспешных стартов (кроме busy).
+
+Проверено на хосте:
+
+- `bash src/build_payload.sh` → `OK -> out/ps5-discord-ng.elf (7261872 bytes)`
+  (`out/build-27p.log`), embed-версия `26.12.27p`;
+- оба `PRELUDE_*` из текущего `src/hermes_ui.c` проходят `node --check`
+  (`PRELUDE_OV` — 15445 байт);
+- JS из `web/panel.html` и `web/watch.html` проходит `node --check`;
+- предупреждения сборки — только штатные `ld.lld: cannot find entry symbol
+  _start` для cave-объектов.
+
+На PS5 нужно проверить:
+
+1. **Системный UI:** начать watch в Full Screen, открыть Game Base/Control
+   Center кнопкой PS. В логе должны появиться `[ui] system UI overlaid=1`,
+   картинка должна исчезнуть/показать меню; после закрытия — `=0` и картинка
+   возвращается. Если `[ui]` строк нет или статус всегда unavailable — NID/API
+   не сработали, и native Full Screen будет работать как Large PiP; сообщить
+   лог.
+2. **Первый вход:** до первого увиденного system UI Full Screen должен
+   показываться как Large PiP (это страховка от ловушки). После открытия PS-меню
+   один раз в этом запуске payload Full Screen станет доступен.
+3. **Повторный watch:** завершить стрим, начать новый (из меню PS5 и из
+   браузера). Проверить, что PiP снова обновляется, а в логе растёт
+   `[pip] HTTP JPEG frames=`; отсутствие роста при живом `vframes` укажет на
+   оставшуюся проблему RNPS Image.
+4. **Stop:** остановить watch кнопкой в веб-панели/браузерном плеере и кнопкой
+   **Stop watching** в Game Base; проверить `[watch] session ended (stopped)`.
+5. **Звук:** отдельно проверить `apkts` в `[watch] rtp stats`; в этом логе он
+   был 0.
 
 ## 27o: поиск уже идущего стрима, выход из Full Screen, порядок кадров и 10 fps
 

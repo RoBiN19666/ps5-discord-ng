@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Downloads and builds the static libraries src/build_payload.sh links, into
+# ~/dave-ps5-test/prefix. Run once before the first payload build.
+# Versions are listed in DEPENDENCIES.md; keep both in sync. Finished libraries are
+# reused, so after changing a version delete its .a files from prefix/lib.
 set -euo pipefail
 export PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK:-$HOME/ps5-payload-sdk}"
 export LLVM_CONFIG="${LLVM_CONFIG:-$HOME/bin/llvm-config}"
@@ -9,17 +13,21 @@ PFX="$ROOT/prefix"
 mkdir -p "$ROOT" "$PFX"
 cd "$ROOT"
 
-[ -d libdave ] || git clone --depth 1 https://github.com/discord/libdave.git
-MLSPP_REF=$(python3 -c 'import json; d=json.load(open("libdave/cpp/vcpkg-alts/overlay-ports/mlspp/vcpkg.json")); print(d.get("version", d.get("version-string", "main")))')
-echo "=== MLSPP_REF=$MLSPP_REF ==="
+# fetch <dir> <url> <commit>: check out exactly that commit.
+fetch() {
+  [ -d "$1/.git" ] || git init -q "$1"
+  [ "$(git -C "$1" rev-parse -q --verify HEAD || true)" = "$3" ] && return 0
+  git -C "$1" fetch -q --depth 1 "$2" "$3"
+  git -C "$1" checkout -q -f --detach "$3"
+}
 
-[ -d json ] || git clone --depth 1 https://github.com/nlohmann/json.git
-[ -d boringssl ] || git clone --depth 1 https://github.com/google/boringssl.git
+fetch libdave   https://github.com/discord/libdave.git   b5463c443df74db75a713c775b09a847621e6d62 # v1.3.0/cpp
+fetch mlspp     https://github.com/cisco/mlspp.git       1cc50a124a3bc4e143a787ec934280dc70c1034d # the version libdave asks for
+fetch boringssl https://github.com/google/boringssl.git  e9c7cc6aa4d3b755410958b2b9432b3e1e770956
+fetch json      https://github.com/nlohmann/json.git     322063822f66533bb81ef8e938fd07e5f6394917
+fetch opus      https://github.com/xiph/opus.git         ddbe48383984d56acd9e1ab6a090c54ca6b735a6 # v1.5.2
+
 sed -i 's/if (getentropy(out, todo) != 0) {/arc4random_buf(out, todo); if (0) {/' boringssl/crypto/rand/getentropy.cc
-if [ ! -d mlspp ]; then
-  git clone --depth 1 https://github.com/cisco/mlspp.git
-fi
-(cd mlspp && git fetch --depth 1 origin "$MLSPP_REF" && git checkout -f FETCH_HEAD)
 sed -i '/add_subdirectory(mls_ds)/d; /add_subdirectory(mls_vectors)/d' mlspp/lib/CMakeLists.txt || true
 
 echo "=== 1. nlohmann_json ==="
@@ -94,7 +102,6 @@ cmake --build build-dave -j"$(nproc)"
 cmake --install build-dave
 
 echo "=== 5. libopus ==="
-[ -d opus ] || git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git
 if [ ! -f "$PFX/lib/libopus.a" ]; then
   rm -rf build-opus
   prospero-cmake -S opus -B build-opus \

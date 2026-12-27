@@ -118,6 +118,11 @@ struct discord_ctx {
     uint32_t _pad_watch;         /* 0x73c */
     char watch_delete_reason[64];/* 0x740 */
 };
+_Static_assert(offsetof(struct discord_ctx, watch_sc_seq) == 0x548, "watch_sc_seq offset");
+_Static_assert(offsetof(struct discord_ctx, watch_key) == 0x550, "watch_key offset");
+_Static_assert(offsetof(struct discord_ctx, watch_token) == 0x690, "watch_token offset");
+_Static_assert(offsetof(struct discord_ctx, self_user_id) == 0x710, "self_user_id offset");
+_Static_assert(offsetof(struct discord_ctx, watch_delete_seq) == 0x730, "watch_delete_seq offset");
 _Static_assert(sizeof(struct discord_ctx) == 0x780, "discord_ctx watch block size");
 
 /* Pre-formatted web identity strings past the trampolines; must match DD_*_OFF in src/main.c */

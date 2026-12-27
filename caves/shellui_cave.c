@@ -10,6 +10,7 @@ typedef void (*fn_mono_gc_wbarrier)(void *ptr, void *value);
 typedef void *(*fn_get_avail_orig)(void *self, void *arg1);
 typedef int32_t (*fn_send_text_orig)(void *handle, void *mono_str);
 typedef void (*fn_on_np_state)(void *self);
+typedef void (*fn_sleep)(uint32_t usec);
 
 /* MonoString layout in Mono SGen (64-bit): +0x10 length (UTF-16), +0x14 chars[] */
 struct mono_string {
@@ -52,7 +53,21 @@ struct shellui_ctx {
     uint32_t ident_len;             /* 0x1a4: bytes in the buffer at IDENT_OFF */
     uint32_t ident_stale;           /* 0x1a8: messages sent with an old token, replaced */
     uint32_t gw_ready;              /* 0x1ac: payload's Go Live gateway reached READY */
+    uint32_t gw_phase;              /* 0x1b0: 0 offline, 1 connecting, 2 identifying, 3 ready */
+    uint32_t native_priority;       /* 0x1b4: native client asked for the token first */
+    uint64_t sleep_fn;              /* 0x1b8: sceKernelUsleep resolved in ShellUI */
+    uint32_t gw_wait_calls;         /* 0x1c0: phase-2 READY waits entered */
+    uint32_t gw_wait_timeouts;      /* 0x1c4: waits ended still not READY */
+    uint32_t gw_wait_last_ms;       /* 0x1c8: iterations of the last wait */
 };
+
+_Static_assert(offsetof(struct shellui_ctx, gw_ready) == 0x1ac, "gw_ready offset");
+_Static_assert(offsetof(struct shellui_ctx, gw_phase) == 0x1b0, "gw_phase offset");
+_Static_assert(offsetof(struct shellui_ctx, native_priority) == 0x1b4, "native_priority offset");
+_Static_assert(offsetof(struct shellui_ctx, sleep_fn) == 0x1b8, "sleep_fn offset");
+_Static_assert(offsetof(struct shellui_ctx, gw_wait_calls) == 0x1c0, "gw_wait_calls offset");
+_Static_assert(offsetof(struct shellui_ctx, gw_wait_timeouts) == 0x1c4, "gw_wait_timeouts offset");
+_Static_assert(offsetof(struct shellui_ctx, gw_wait_last_ms) == 0x1c8, "gw_wait_last_ms offset");
 
 /* Capture buffer past the trampolines; must match SH_IDENT_OFF/SH_IDENT_CAP in src/main.c */
 #define IDENT_OFF     0xC80u
@@ -137,13 +152,49 @@ void hook_get_token(void *self, void *cancel_tok) {
     if (!self) return;
     g_ctx.last_accessor = (uint64_t)self;
 
-    /* The native voice daemon must not authenticate before the payload's own
-     * Go Live/Rich Presence gateway has reached READY; two simultaneous
-     * IDENTIFYs with one token can revoke the session before we get READY.
-     * Wait briefly for the payload to set gw_ready (it usually takes ~4 s). */
-    if (!g_ctx.gw_ready) {
-        uint64_t start = cave_rdtsc();
-        while (!g_ctx.gw_ready && (cave_rdtsc() - start) < 20000000000ULL) { }
+    /* Coordinate the one-token race without a long UI-thread stall:
+     *  - if the payload is connecting/pre-IDENTIFY, let native go first and let
+     *    the payload wait for our READY (native_priority);
+     *  - if the payload already sent IDENTIFY, wait briefly (sleep, not spin)
+     *    for its READY before releasing the token;
+     *  - when the payload is offline there is nothing to wait for. */
+    if (!__atomic_load_n(&g_ctx.gw_ready, __ATOMIC_SEQ_CST)) {
+        uint32_t phase = __atomic_load_n(&g_ctx.gw_phase, __ATOMIC_SEQ_CST);
+        int wait_for_payload = (phase >= 2);
+        if (!wait_for_payload) {
+            /* Publish native ownership, then re-read the phase. The payload
+             * freezes ShellUI while it claims phase 2, so if it won we must
+             * withdraw and wait for its READY. */
+            __atomic_store_n(&g_ctx.native_priority, 1, __ATOMIC_SEQ_CST);
+            phase = __atomic_load_n(&g_ctx.gw_phase, __ATOMIC_SEQ_CST);
+            if (phase >= 2) {
+                __atomic_store_n(&g_ctx.native_priority, 0, __ATOMIC_SEQ_CST);
+                wait_for_payload = 1;
+            }
+        }
+        if (wait_for_payload) {
+            g_ctx.gw_wait_calls++;
+            unsigned waited = 0;
+            fn_sleep slp = (fn_sleep)g_ctx.sleep_fn;
+            if (slp) {
+                for (unsigned i = 0; i < 5000 &&
+                     !__atomic_load_n(&g_ctx.gw_ready, __ATOMIC_SEQ_CST) &&
+                     __atomic_load_n(&g_ctx.gw_phase, __ATOMIC_SEQ_CST) >= 2; i++) {
+                    slp(1000);
+                    waited = i + 1;
+                }
+            } else {
+                uint64_t start = cave_rdtsc();
+                while (!__atomic_load_n(&g_ctx.gw_ready, __ATOMIC_SEQ_CST) &&
+                       __atomic_load_n(&g_ctx.gw_phase, __ATOMIC_SEQ_CST) >= 2 &&
+                       (cave_rdtsc() - start) < 5000000000ULL)
+                    __asm__ __volatile__("pause");
+            }
+            if (!__atomic_load_n(&g_ctx.gw_ready, __ATOMIC_SEQ_CST) &&
+                __atomic_load_n(&g_ctx.gw_phase, __ATOMIC_SEQ_CST) >= 2)
+                g_ctx.gw_wait_timeouts++;
+            g_ctx.gw_wait_last_ms = waited;
+        }
     }
 
     fn_mono_domain_get dom_get = (fn_mono_domain_get)g_ctx.mono_domain_get;

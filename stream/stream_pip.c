@@ -24,10 +24,41 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
+/* The PiP producer is an Image decoder in ShellUI. Do not hand it an
+ * arbitrarily huge JPEG just because it is under the byte limit. */
+static int jpeg_dimensions_ok(const uint8_t *p, size_t len) {
+    size_t i = 2;
+    while (i + 4 <= len) {
+        if (p[i] != 0xff) { i++; continue; }
+        while (i < len && p[i] == 0xff) i++;
+        if (i >= len) break;
+        uint8_t m = p[i++];
+        if (m == 0xd8 || m == 0xd9 || m == 0x01 || (m >= 0xd0 && m <= 0xd7)) continue;
+        if (m == 0xda) break; /* SOS: no SOF before the scan */
+        if (i + 2 > len) break;
+        size_t seg = ((size_t)p[i] << 8) | p[i + 1];
+        if (seg < 2 || i + seg > len) break;
+        int is_sof = (m == 0xc0 || m == 0xc1 || m == 0xc2 || m == 0xc3 ||
+                      m == 0xc5 || m == 0xc6 || m == 0xc7 || m == 0xc9 ||
+                      m == 0xca || m == 0xcb || m == 0xcd || m == 0xce ||
+                      m == 0xcf);
+        if (is_sof) {
+            if (seg < 7) return 0;
+            unsigned h = ((unsigned)p[i + 3] << 8) | p[i + 4];
+            unsigned w = ((unsigned)p[i + 5] << 8) | p[i + 6];
+            return w > 0 && h > 0 && w <= 4096 && h <= 4096 &&
+                   (uint64_t)w * h <= 16u * 1024u * 1024u;
+        }
+        i += seg;
+    }
+    return 0;
+}
+
 int stream_pip_upload(const uint8_t *jpeg, size_t len) {
     if (!jpeg || len < 4 || len > PIP_MAX_BYTES) return -1;
     if (jpeg[0] != 0xff || jpeg[1] != 0xd8) return -1;
     if (jpeg[len - 2] != 0xff || jpeg[len - 1] != 0xd9) return -1;
+    if (!jpeg_dimensions_ok(jpeg, len)) return -1;
     uint8_t *copy = (uint8_t *)malloc(len);
     if (!copy) return -1;
     memcpy(copy, jpeg, len);
@@ -56,6 +87,7 @@ int stream_pip_upload_native(const uint8_t *jpeg, size_t len) {
     if (!jpeg || len < 4 || len > PIP_MAX_BYTES) return -1;
     if (jpeg[0] != 0xff || jpeg[1] != 0xd8) return -1;
     if (jpeg[len - 2] != 0xff || jpeg[len - 1] != 0xd9) return -1;
+    if (!jpeg_dimensions_ok(jpeg, len)) return -1;
     uint8_t *copy = (uint8_t *)malloc(len);
     if (!copy) return -1;
     memcpy(copy, jpeg, len);

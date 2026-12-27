@@ -35,6 +35,50 @@ using json = nlohmann::json;
 
 extern "C" int sceKernelGetOpenPsId(uint8_t out[16]) __attribute__((weak));
 extern "C" int ps5_bridge_write(pid_t pid, uintptr_t addr, const void *buf, size_t len);
+extern "C" int ps5_bridge_read(pid_t pid, uintptr_t addr, void *buf, size_t len);
+extern "C" int ps5_bridge_claim_payload(pid_t pid, uintptr_t state_addr, uintptr_t prio_addr);
+extern "C" int shellui_native_gateway_status(void);
+
+/* ShellUI cave offsets shared with src/main.c and caves/shellui_cave.c. */
+#define GW_SH_READY_OFF 0x1acu
+#define GW_SH_PHASE_OFF 0x1b0u
+#define GW_SH_PRIO_OFF  0x1b4u
+static std::atomic<int> g_sh_pid{0};
+static std::atomic<uintptr_t> g_sh_cave{0};
+
+extern "C" void stream_gw_set_shellui(int shell_pid, uintptr_t cave) {
+    g_sh_pid.store(shell_pid);
+    g_sh_cave.store(cave);
+}
+
+/* ready=0/1 and phase=0/1/2/3 are written together so the cave never sees a
+ * stale READY flag after a reconnect. */
+static int gw_shell_set_state(int ready, uint32_t phase) {
+    int pid = g_sh_pid.load();
+    uintptr_t cave = g_sh_cave.load();
+    if (pid <= 0 || !cave) return -1;
+    uint32_t v[2] = { ready ? 1u : 0u, phase };
+    return ps5_bridge_write(pid, cave + GW_SH_READY_OFF, v, sizeof(v));
+}
+
+static int gw_shell_clear_priority(void) {
+    int pid = g_sh_pid.load();
+    uintptr_t cave = g_sh_cave.load();
+    if (pid <= 0 || !cave) return -1;
+    uint32_t v = 0;
+    return ps5_bridge_write(pid, cave + GW_SH_PRIO_OFF, &v, sizeof(v));
+}
+
+/* 1 = payload owns IDENTIFY (phase 2 written), 0 = native asked first,
+ * -1 = attach/read/write failed. With no ShellUI configured there is nobody
+ * to race against. */
+static int gw_shell_claim_payload(void) {
+    int pid = g_sh_pid.load();
+    uintptr_t cave = g_sh_cave.load();
+    if (pid <= 0 || !cave) return 1;
+    return ps5_bridge_claim_payload(pid, cave + GW_SH_READY_OFF,
+                                    cave + GW_SH_PRIO_OFF);
+}
 
 /* ---- Vault reader (byte-for-byte compatible with src/vault.c) ---- */
 static const uint8_t VAULT_MAGIC[8] = {'D','S','C','N','G','V','0','1'};
@@ -644,6 +688,9 @@ static std::atomic<uint32_t> g_focused_app{0}; /* app id with focus, 0 = unknown
 static std::atomic<int> g_user_away{0};       /* PS5 user logged out (rest mode) */
 static std::atomic<uint32_t> g_ctrl_app{0};    /* app id with controller focus, 0 = unknown */
 static std::atomic<uint32_t> g_ctrl_seq{0};    /* bumped whenever g_ctrl_app changes */
+static std::atomic<int> g_system_ui{-1};       /* -1 unknown, 0 not overlaid, 1 overlaid */
+static std::atomic<int> g_system_ui_seen{0};   /* this payload has seen the system UI overlaid */
+static std::atomic<uint64_t> g_system_ui_ms{0};/* last successful poll */
 
 /* Capture the whole screen only when the system UI is in front: on Home (no
  * game, or the game in the background) and while the Control Center has the
@@ -1649,6 +1696,69 @@ static uint64_t rand_ms(uint64_t lo, uint64_t hi) {
 /* Reconnects RESUME the existing session like the official clients, instead of
  * opening a new session with IDENTIFY each time. A fresh IDENTIFY only happens
  * at startup or when Discord says the session can't be resumed. */
+/* When ShellUI's native client asks for the token first, it is already allowed
+ * to identify. Wait (in this background gateway thread, never on ShellUI's UI
+ * thread) for it to become READY before the payload sends its own IDENTIFY. */
+static void gw_wait_native_ready(int timeout_ms) {
+    uint64_t t0 = now_ms();
+    int last = -2;
+    while (!g_quit.load()) {
+        int st = shellui_native_gateway_status();
+        if (st != last) {
+            last = st;
+            slog("[gw] native Discord gateway status=%d while waiting for its READY\n", st);
+        }
+        if (st == 9) return; /* ShellUI client is ready */
+        if (now_ms() - t0 >= (uint64_t)timeout_ms) {
+            slog("[gw] native Discord client did not reach READY within %d ms; leaving payload IDENTIFY unblocked\n",
+                 timeout_ms);
+            return;
+        }
+        gw_sleep(100);
+    }
+}
+
+/* Coordinate the single-token IDENTIFY race without stalling ShellUI:
+ *  - phase 1: payload is connecting; a native token request returns immediately
+ *    and sets native_priority, then the payload waits for native READY;
+ *  - phase 2: payload has sent IDENTIFY; the cave waits briefly for payload READY;
+ *  - phase 3: payload is READY, so native may identify.
+ * The short loop below checks native_priority again after entering phase 2,
+ * which closes the race between reading the flag and sending IDENTIFY. */
+static void gw_coordinate_identify(void) {
+    int logged = 0;
+    int claim_errors = 0;
+    for (;;) {
+        if (g_quit.load()) return;
+        if (gw_shell_set_state(0, 1) != 0 && !logged) {
+            slog("[gw] token-gate state write failed; continuing with best effort\n");
+            logged = 1;
+        }
+        int claimed = gw_shell_claim_payload();
+        if (claimed == 1) return;
+        if (claimed == 0) {
+            if (!logged) {
+                slog("[gw] native client requested the token first; waiting for its READY\n");
+                logged = 1;
+            }
+            gw_wait_native_ready(6000);
+            if (gw_shell_clear_priority() != 0) {
+                slog("[gw] could not clear native_priority; proceeding without a clean gate\n");
+                gw_shell_set_state(0, 2);
+                return;
+            }
+            continue;
+        }
+        if (++claim_errors >= 5) {
+            slog("[gw] could not freeze ShellUI for the token claim after %d tries; proceeding\n",
+                 claim_errors);
+            gw_shell_set_state(0, 2);
+            return;
+        }
+        gw_sleep(100);
+    }
+}
+
 static void *main_gw_thread(void *arg) {
     (void)arg;
     srandom((unsigned)now_ms());
@@ -1657,13 +1767,19 @@ static void *main_gw_thread(void *arg) {
     int64_t resume_seq = -1;
     bool can_resume = false;
     uint64_t backoff_ms = 1000;
+    uint64_t auth_conflict_ms = 4000;
 
     while (!g_quit.load()) {
         bool resuming = can_resume && !g_session_id.empty();
         const char *host = resuming && !resume_host.empty() ? resume_host.c_str() : "gateway.discord.gg";
         slog("[gw] %s wss://%s/?encoding=json&v=9\n", resuming ? "resuming via" : "connecting to", host);
+        /* Tell ShellUI the payload is still connecting. A native token request
+         * now returns immediately and sets native_priority; the payload will
+         * wait for native READY before its own IDENTIFY. */
+        gw_shell_set_state(0, 1);
         stream_ws_t *ws = stream_ws_connect(host, 443, "/?encoding=json&v=9");
         if (!ws) {
+            gw_shell_set_state(0, 0);
             if (resuming) resume_host.clear(); /* fall back to the main gateway host */
             gw_sleep(backoff_ms + rand_ms(0, 1000));
             backoff_ms = backoff_ms * 2 > 60000 ? 60000 : backoff_ms * 2;
@@ -1688,6 +1804,8 @@ static void *main_gw_thread(void *arg) {
         int64_t game_start_ms = 0;
         uint16_t gw_close = 0;
         uint64_t retry_ms = 0;        /* set by INVALID_SESSION: wait before reconnecting */
+        uint64_t last_sysui = 0;
+        int sysui_logged = -2;
 
         while (!g_quit.load()) {
             uint64_t t = now_ms();
@@ -1705,6 +1823,22 @@ static void *main_gw_thread(void *arg) {
             if (t - last_focus >= 1000) {
                 last_focus = t;
                 g_focused_app.store(presence_focused_app_id());
+            }
+            /* The native Full Screen PiP is a ShellUI overlay and can sit above
+             * the Control Center. Poll the system service that tells an
+             * application when the system UI is on top, so the PiP can get out
+             * of the way and Game Base remains usable. */
+            if (t - last_sysui >= 100) {
+                last_sysui = t;
+                int ui = presence_system_ui_overlaid();
+                g_system_ui.store(ui);
+                g_system_ui_ms.store(t);
+                if (ui == 1) g_system_ui_seen.store(1);
+                if (ui != sysui_logged) {
+                    sysui_logged = ui;
+                    if (ui < 0) slog("[ui] system UI status unavailable\n");
+                    else slog("[ui] system UI overlaid=%d\n", ui);
+                }
             }
             if (got_ready && (last_pres == 0 || t - last_pres >= 5000)) {
                 last_pres = t;
@@ -2173,7 +2307,16 @@ static void *main_gw_thread(void *arg) {
             if (rr == 0) continue;
 
             if (op_ws == WS_OP_TEXT) {
-                json msg = json::parse((const char *)buf, (const char *)buf + len, nullptr, false);
+                json msg;
+                try {
+                    msg = json::parse((const char *)buf, (const char *)buf + len, nullptr, false);
+                } catch (const std::bad_alloc &) {
+                    slog("[gw] out of memory parsing a %zu byte message, reconnecting\n", len);
+                    free(buf);
+                    break;
+                }
+                if (msg.is_discarded())
+                    slog("[gw] ignored a %zu byte message that isn't valid JSON\n", len);
                 if (!msg.is_discarded() && msg.contains("op")) {
                     int op = msg["op"].get<int>();
                     if (msg.contains("s") && msg["s"].is_number_integer()) {
@@ -2182,6 +2325,8 @@ static void *main_gw_thread(void *arg) {
                     if (op == 10) { /* HELLO */
                         if (msg.contains("d") && msg["d"].contains("heartbeat_interval"))
                             hb_interval = (uint64_t)msg["d"]["heartbeat_interval"].get<double>();
+                        gw_coordinate_identify();
+                        if (g_quit.load()) break;
                         if (resuming) {
                             json res = {
                                 {"op", 6},
@@ -2210,6 +2355,7 @@ static void *main_gw_thread(void *arg) {
                                 }}
                             };
                             ws_send_json(ws, ident);
+                            slog("[gw] HELLO received, sent IDENTIFY\n");
                         }
                         sent_identify = 1;
                         /* First heartbeat after interval * jitter, as the spec asks. */
@@ -2277,7 +2423,9 @@ static void *main_gw_thread(void *arg) {
                             log_redact_secret(uname.c_str());
                             log_redact_secret(uid.c_str());
                             log_redact_secret(sid.c_str());
-                            slog("[gw] READY in_voice=%d\n", !found_cid.empty());
+                            slog("[gw] READY in_voice=%d (%zu bytes)\n", !found_cid.empty(), len);
+                            auth_conflict_ms = 4000;
+                            gw_shell_set_state(1, 3);
                         } else if (evt == "READY_SUPPLEMENTAL") {
                             /* With PRIORITIZED_READY_PAYLOAD (capability 32), guild voice
                              * states can arrive here instead of in READY. */
@@ -2311,6 +2459,7 @@ static void *main_gw_thread(void *arg) {
                             got_ready = 1;
                             last_pres = 0;
                             backoff_ms = 1000;
+                            gw_shell_set_state(1, 3);
                             slog("[gw] RESUMED\n");
                         } else if (evt == "GUILD_CREATE") {
                             cache_single_guild(d);
@@ -2560,20 +2709,49 @@ static void *main_gw_thread(void *arg) {
         g_st.gw_connected = 0;
         pthread_mutex_unlock(&g_mtx);
         stream_ws_close(ws);
+        gw_shell_set_state(0, 0);
 
         /* 4004 = Authentication failed: the token was revoked (e.g. the user logged
          * out of the Discord session it came from). Retrying can never succeed, so
          * ask for a fresh sign-in on the next launch instead. */
         if (gw_close == 4004) {
+            /* A duplicate session can produce 4004 even when the token itself
+             * is still valid. Do not destroy the saved sign-in until Discord's
+             * REST API agrees that the token is invalid. */
+            char *probe_body = nullptr;
+            int probe = discord_api_get("/api/v9/users/@me", &probe_body, 64 * 1024);
+            free(probe_body);
+            if (probe == 200) {
+                slog("[gw] gateway 4004 but REST token check succeeded; treating as session conflict\n");
+                can_resume = false;
+                resume_host.clear();
+                pthread_mutex_lock(&g_mtx);
+                snprintf(g_st.last_error, sizeof(g_st.last_error),
+                         "Discord gateway session conflict; reconnecting...");
+                pthread_mutex_unlock(&g_mtx);
+                if (g_quit.load()) break;
+                gw_sleep(auth_conflict_ms + rand_ms(0, 1000));
+                if (auth_conflict_ms < 60000) auth_conflict_ms = auth_conflict_ms * 2 > 60000 ? 60000 : auth_conflict_ms * 2;
+                continue;
+            }
+            if (probe != 401 && probe != 403) {
+                slog("[gw] gateway 4004 but REST token check was inconclusive (status=%d); retrying\n", probe);
+                can_resume = false;
+                resume_host.clear();
+                if (g_quit.load()) break;
+                gw_sleep(auth_conflict_ms + rand_ms(0, 1000));
+                if (auth_conflict_ms < 60000) auth_conflict_ms = auth_conflict_ms * 2 > 60000 ? 60000 : auth_conflict_ms * 2;
+                continue;
+            }
             int fd = open(REAUTH_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
             if (fd >= 0) close(fd);
             g_reauth.store(1);
             pthread_mutex_lock(&g_mtx);
             snprintf(g_st.last_error, sizeof(g_st.last_error),
-                     "Discord sign-in expired. Relaunch Discord NG to sign in again.");
+                     "Discord sign-in expired. Sign in again with the QR code.");
             pthread_mutex_unlock(&g_mtx);
-            slog("[gw] token rejected by Discord (4004) — sign-in required on next launch\n");
-            dng_notify("Discord NG: your Discord sign-in expired. Relaunch Discord NG to sign in again.");
+            slog("[gw] token rejected by Discord (4004, REST %d) — opening sign-in\n", probe);
+            dng_notify("Discord NG: your Discord sign-in expired. Scan the QR code to sign in again.");
             break;
         }
         /* 4007 invalid seq, 4009 session timed out, 4010+ fatal: start a new session. */
@@ -2614,6 +2792,9 @@ extern "C" int stream_gw_start(void) {
     g_streams.clear();
     g_user_names.clear();
     g_watch = stream_watch_state();
+    g_system_ui.store(-1);
+    g_system_ui_seen.store(0);
+    g_system_ui_ms.store(0);
     g_dd_last_watch_sc_seq = 0;
     g_dd_last_watch_ssu_seq = 0;
     g_dd_last_watch_delete_seq = 0;
@@ -2695,6 +2876,17 @@ extern "C" uint32_t stream_gw_controller_focus_app(void) {
 
 extern "C" uint32_t stream_gw_game_app_id(void) {
     return g_game_app.load();
+}
+
+extern "C" int stream_gw_system_ui_state(void) {
+    uint64_t seen_ms = g_system_ui_ms.load();
+    uint64_t now = seen_ms ? now_ms() : 0;
+    if (!seen_ms || now - seen_ms > 1500) return -1;
+    return g_system_ui.load();
+}
+
+extern "C" int stream_gw_system_ui_seen(void) {
+    return g_system_ui_seen.load();
 }
 
 extern "C" int stream_gw_request_call_sync(const char *channel_id) {
@@ -2788,8 +2980,25 @@ extern "C" void stream_gw_set_daemon_bridge(int dd_pid, uint64_t dd_cave) {
 }
 
 extern "C" int stream_gw_refresh_channels(void) {
+    static uint64_t last_refresh_ms = 0;
+    static int refreshing = 0;
+    pthread_mutex_lock(&g_mtx);
+    uint64_t now = now_ms();
+    if (refreshing || (last_refresh_ms && now >= last_refresh_ms &&
+                       now - last_refresh_ms < 15000)) {
+        pthread_mutex_unlock(&g_mtx);
+        return 0;
+    }
+    refreshing = 1;
+    pthread_mutex_unlock(&g_mtx);
+
     refresh_private_channels_from_rest();
     refresh_guilds_from_rest();
+
+    pthread_mutex_lock(&g_mtx);
+    refreshing = 0;
+    last_refresh_ms = now_ms();
+    pthread_mutex_unlock(&g_mtx);
     return 0;
 }
 

@@ -20,6 +20,7 @@ extern "C" {
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -83,16 +84,24 @@ static int str_ieq(const char *a, const char *b) {
 
 static void send_json(stream_ws_t *ws, const json &j) {
     if (!ws) return;
-    std::string s = j.dump();
-    stream_ws_send_text(ws, s.c_str(), s.size());
+    try {
+        std::string s = j.dump();
+        stream_ws_send_text(ws, s.c_str(), s.size());
+    } catch (const std::exception &e) {
+        slog("[watch] could not serialize a voice message: %s\n", e.what());
+    }
 }
 
 static void send_dave_bin(stream_ws_t *ws, uint8_t op, const uint8_t *payload, size_t len) {
     if (!ws) return;
-    std::vector<uint8_t> buf(1 + len);
-    buf[0] = op;
-    if (len && payload) memcpy(buf.data() + 1, payload, len);
-    stream_ws_send_binary(ws, buf.data(), buf.size());
+    try {
+        std::vector<uint8_t> buf(1 + len);
+        buf[0] = op;
+        if (len && payload) memcpy(buf.data() + 1, payload, len);
+        stream_ws_send_binary(ws, buf.data(), buf.size());
+    } catch (const std::exception &e) {
+        slog("[watch] could not send a binary voice message: %s\n", e.what());
+    }
 }
 
 static bool send_all(int fd, const void *data, size_t len) {
@@ -126,7 +135,8 @@ static void send_http_error(int fd, int code, const char *text) {
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: text/plain; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
         "Connection: close\r\n\r\n",
         code, code == 503 ? "Service Unavailable" : "Bad Request",
         strlen(text));
@@ -195,7 +205,13 @@ struct MediaQueue {
             bytes -= f.len;
             free(f.data);
         }
-        q.push_back(MediaFrag{data, len});
+        try {
+            q.push_back(MediaFrag{data, len});
+        } catch (...) {
+            pthread_mutex_unlock(&mtx);
+            free(data);
+            return;
+        }
         bytes += len;
         pthread_cond_broadcast(&cv);
         pthread_mutex_unlock(&mtx);
@@ -282,6 +298,11 @@ struct WatchSession {
 };
 
 static WatchSession g_sv;
+/* Serialises start requests. Without this, two callers can both pass the
+ * running/starting check, then one resets the session while the other is
+ * still negotiating with the gateway. A later start intentionally replaces
+ * an active watch, but that replacement must be decided under one lock. */
+static pthread_mutex_t g_start_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void sv_set_error(const char *msg) {
     pthread_mutex_lock(&g_sv.mtx);
@@ -314,6 +335,11 @@ static int key_is_valid(const char *key) {
 /* ------------------------------------------------------------------------- */
 
 struct VideoRx {
+    static constexpr size_t kMaxNal = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxAccessUnit = 16u * 1024u * 1024u;
+    static constexpr unsigned kMaxNalsPerFrame = 512;
+    static constexpr uint64_t kFrameTimeoutMs = 1500;
+
     int have_seq;
     uint16_t next_seq;
     int broken;
@@ -325,6 +351,8 @@ struct VideoRx {
     std::vector<uint8_t> nalu;
     int fu_active;
     int frame_has_idr;
+    unsigned frame_nals;
+    uint64_t frame_start_ms;
     uint32_t frame_ts;
     int frame_has_ts;
     std::vector<uint8_t> sps;
@@ -340,15 +368,11 @@ struct VideoRx {
 
     VideoRx() : have_seq(0), next_seq(0), broken(1), need_keyframe(1),
                 last_pkt_ms(0), last_frame_ms(0), last_pli_ms(0), fu_active(0), frame_has_idr(0),
+                frame_nals(0), frame_start_ms(0),
                 frame_ts(0), frame_has_ts(0), have_base(0), base_ts(0),
                 have_last_ts(0), last_ts(0), last_dur(3000),
                 video_ssrc_known(0), frame_ready(0), stat_pkts(0), stat_frames(0),
-                stat_seq_gap(0), stat_reorder(0), stat_ts_gap(0), stat_idr_frames(0) {
-        frame.reserve(4u * 1024u * 1024u);
-        nalu.reserve(256u * 1024u);
-        sps.reserve(256);
-        pps.reserve(256);
-    }
+                stat_seq_gap(0), stat_reorder(0), stat_ts_gap(0), stat_idr_frames(0) {}
 
     void reset_frame() {
         frame.clear();
@@ -357,17 +381,45 @@ struct VideoRx {
         frame_has_idr = 0;
         frame_has_ts = 0;
         frame_ready = 0;
+        frame_nals = 0;
+        frame_start_ms = 0;
     }
 
-    void add_nal(const uint8_t *nal, size_t len) {
-        if (!nal || len == 0) return;
+    bool add_nal(const uint8_t *nal, size_t len) {
+        if (!nal || len == 0) return true;
+        if (++frame_nals > kMaxNalsPerFrame) {
+            broken = 1;
+            need_keyframe = 1;
+            reset_frame();
+            return false;
+        }
+        if (len > kMaxNal || frame.size() + 4u + len > kMaxAccessUnit) {
+            broken = 1;
+            need_keyframe = 1;
+            reset_frame();
+            return false;
+        }
         uint8_t type = nal[0] & 0x1f;
         static const uint8_t sc[4] = {0, 0, 0, 1};
-        frame.insert(frame.end(), sc, sc + 4);
-        frame.insert(frame.end(), nal, nal + len);
+        try {
+            frame.insert(frame.end(), sc, sc + 4);
+            frame.insert(frame.end(), nal, nal + len);
+        } catch (const std::bad_alloc &) {
+            broken = 1;
+            need_keyframe = 1;
+            reset_frame();
+            return false;
+        }
         if (type == 5) frame_has_idr = 1;
-        if (type == 7) sps.assign(nal, nal + len);
-        if (type == 8) pps.assign(nal, nal + len);
+        if (type == 7) {
+            try { sps.assign(nal, nal + len); }
+            catch (const std::bad_alloc &) { sps.clear(); }
+        }
+        if (type == 8) {
+            try { pps.assign(nal, nal + len); }
+            catch (const std::bad_alloc &) { pps.clear(); }
+        }
+        return true;
     }
 
     /* Feed one RTP payload. Returns true when an access unit is complete. */
@@ -405,22 +457,29 @@ struct VideoRx {
             need_keyframe = 1;
             reset_frame();
         }
+        last_pkt_ms = now_ms();
         if (!frame_has_ts) {
             frame_ts = ts;
             frame_has_ts = 1;
+            frame_start_ms = last_pkt_ms;
         }
-        last_pkt_ms = now_ms();
+        if (frame_start_ms && last_pkt_ms - frame_start_ms > kFrameTimeoutMs) {
+            broken = 1;
+            need_keyframe = 1;
+            reset_frame();
+            return 0;
+        }
 
         uint8_t type = p[0] & 0x1f;
         if (type >= 1 && type <= 23) {
-            add_nal(p, len);
+            if (!add_nal(p, len)) return 0;
         } else if (type == 24) { /* STAP-A */
             size_t off = 1;
             while (off + 2 <= len) {
                 size_t n = get_be16(p + off);
                 off += 2;
                 if (n == 0 || off + n > len) break;
-                add_nal(p + off, n);
+                if (!add_nal(p + off, n)) return 0;
                 off += n;
             }
         } else if (type == 28) { /* FU-A */
@@ -430,13 +489,36 @@ struct VideoRx {
             int end = (fu & 0x40) != 0;
             if (start) {
                 nalu.clear();
-                nalu.push_back((uint8_t)((p[0] & 0xe0) | (fu & 0x1f)));
+                try {
+                    nalu.push_back((uint8_t)((p[0] & 0xe0) | (fu & 0x1f)));
+                } catch (const std::bad_alloc &) {
+                    broken = 1;
+                    need_keyframe = 1;
+                    reset_frame();
+                    return 0;
+                }
                 fu_active = 1;
             }
             if (!fu_active) return 0;
-            if (len > 2) nalu.insert(nalu.end(), p + 2, p + len);
+            if (len > 2) {
+                if (nalu.size() + (len - 2) > kMaxNal) {
+                    broken = 1;
+                    need_keyframe = 1;
+                    reset_frame();
+                    return 0;
+                }
+                try {
+                    nalu.insert(nalu.end(), p + 2, p + len);
+                } catch (const std::bad_alloc &) {
+                    broken = 1;
+                    need_keyframe = 1;
+                    reset_frame();
+                    return 0;
+                }
+            }
             if (end) {
-                add_nal(nalu.data(), nalu.size());
+                bool ok = add_nal(nalu.data(), nalu.size());
+                if (!ok) return 0;
                 nalu.clear();
                 fu_active = 0;
             }
@@ -446,7 +528,8 @@ struct VideoRx {
         }
 
         if (marker) {
-            out_frame = frame.empty() ? NULL : frame.data();
+            if (frame.empty()) return 0;
+            out_frame = frame.data();
             out_len = frame.size();
             out_ts = frame_ts;
             out_idr = frame_has_idr;
@@ -513,6 +596,8 @@ static void watch_thread_main(void) {
     int64_t seq_ack = -1;
     uint64_t live_since = 0;
     uint64_t connect_deadline = 0;
+    uint64_t rtp_rate_ms = 0;
+    unsigned rtp_rate_pkts = 0;
 
     /* Wait for Discord's STREAM_CREATE + STREAM_SERVER_UPDATE reply. */
     {
@@ -611,6 +696,8 @@ static void watch_thread_main(void) {
 
     last_hb = now_ms();
     connect_deadline = now_ms() + 20000;
+    rtp_rate_ms = now_ms();
+    rtp_rate_pkts = 0;
 
     while (!sv->stop_flag.load()) {
         uint64_t t = now_ms();
@@ -640,6 +727,15 @@ static void watch_thread_main(void) {
             if (got == 0) break;
             if (is_rtcp) continue;
             if (plen < 12 || (plain[0] >> 6) != 2) continue;
+            if (t - rtp_rate_ms >= 1000) {
+                rtp_rate_ms = t;
+                rtp_rate_pkts = 0;
+            }
+            if (++rtp_rate_pkts > 8000) {
+                if (rtp_rate_pkts == 8001)
+                    slog("[watch] RTP rate limit exceeded; dropping excess packets\n");
+                continue;
+            }
 
             size_t hdr = 12 + (size_t)(plain[0] & 0x0f) * 4;
             if (hdr > plen) continue;
@@ -670,7 +766,12 @@ static void watch_thread_main(void) {
                 if (!audio_ssrc) audio_ssrc = ssrc;
                 rx_audio++;
                 if (media_started) {
-                    audio_dec.resize(payload_len + 256);
+                    try {
+                        audio_dec.resize(payload_len + 256);
+                    } catch (const std::bad_alloc &) {
+                        slog("[watch] out of memory preparing an audio packet\n");
+                        continue;
+                    }
                     size_t out_len = 0;
                     if (stream_dave_decrypt(dave, 0, payload, payload_len,
                                             audio_dec.data(), audio_dec.size(), &out_len) == 0 &&
@@ -749,16 +850,25 @@ static void watch_thread_main(void) {
                                                  w, h, &vi, &vlen);
                 int aok = stream_mp4_audio_init(48000, 2, &ai, &alen);
                 if (vok == 0 && aok == 0) {
+                    int init_ok = 1;
                     pthread_mutex_lock(&sv->mtx);
                     if (!sv->info_ready) {
-                        sv->vinit.assign(vi, vi + vlen);
-                        sv->ainit.assign(ai, ai + alen);
-                        snprintf(sv->codec, sizeof(sv->codec), "avc1.%02X%02X%02X",
-                                 profile, compat, level);
-                        sv->width = w;
-                        sv->height = h;
-                        sv->info_ready = 1;
-                        sv->info_ready_ms = t;
+                        try {
+                            sv->vinit.assign(vi, vi + vlen);
+                            sv->ainit.assign(ai, ai + alen);
+                        } catch (const std::bad_alloc &) {
+                            sv->vinit.clear();
+                            sv->ainit.clear();
+                            init_ok = 0;
+                        }
+                        if (init_ok) {
+                            snprintf(sv->codec, sizeof(sv->codec), "avc1.%02X%02X%02X",
+                                     profile, compat, level);
+                            sv->width = w;
+                            sv->height = h;
+                            sv->info_ready = 1;
+                            sv->info_ready_ms = t;
+                        }
                     }
                     pthread_mutex_unlock(&sv->mtx);
                 }
@@ -774,7 +884,14 @@ static void watch_thread_main(void) {
                 continue;
             }
 
-            decbuf.resize(frm_len + 4096);
+            try {
+                decbuf.resize(frm_len + 4096);
+            } catch (const std::bad_alloc &) {
+                v->broken = 1;
+                v->need_keyframe = 1;
+                slog("[watch] out of memory preparing a %zu byte access unit\n", frm_len);
+                continue;
+            }
             size_t dec_len = 0;
             if (stream_dave_decrypt(dave, 1, frm, frm_len,
                                     decbuf.data(), decbuf.size(), &dec_len) != 0 ||
@@ -946,6 +1063,7 @@ static void watch_thread_main(void) {
         if (rr == 0) continue;
 
         if (op_ws == WS_OP_BINARY && len >= 3) {
+            try {
             uint16_t seq = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
             uint8_t vop = buf[2];
             const uint8_t *payload = buf + 3;
@@ -977,6 +1095,12 @@ static void watch_thread_main(void) {
                 } else if (send_ready) {
                     send_json(ws, {{"op", 23}, {"d", {{"transition_id", tid}}}});
                 }
+            }
+            } catch (const std::exception &e) {
+                /* A malformed DAVE transition or allocation failure must not
+                 * take down the payload; drop this message and let the watch
+                 * session continue (it will fail on the next bad frame). */
+                slog("[watch] ignored DAVE binary message after exception: %s\n", e.what());
             }
         } else if (op_ws == WS_OP_TEXT) {
             try {
@@ -1266,6 +1390,7 @@ int stream_view_start_watch(const char *stream_key, int native_audio,
         return -1;
     }
 
+    pthread_mutex_lock(&g_start_mtx);
     pthread_mutex_lock(&g_sv.mtx);
     if (g_sv.running || g_sv.starting) {
         g_sv.stop_flag.store(1);
@@ -1286,6 +1411,7 @@ int stream_view_start_watch(const char *stream_key, int native_audio,
         pthread_mutex_unlock(&g_sv.mtx);
         if (still) {
             if (err && errcap) snprintf(err, errcap, "Previous stream is still closing");
+            pthread_mutex_unlock(&g_start_mtx);
             return -2;
         }
     }
@@ -1307,6 +1433,7 @@ int stream_view_start_watch(const char *stream_key, int native_audio,
     if (g_sv.clients_active > 0) {
         pthread_mutex_unlock(&g_sv.mtx);
         if (err && errcap) snprintf(err, errcap, "Previous viewer is still closing");
+        pthread_mutex_unlock(&g_start_mtx);
         return -2;
     }
 
@@ -1363,6 +1490,7 @@ int stream_view_start_watch(const char *stream_key, int native_audio,
         if (err && errcap) snprintf(err, errcap, "%s",
                                      wrc == -2 ? "Previous watch is still stopping"
                                                : "Join a Discord voice channel first");
+        pthread_mutex_unlock(&g_start_mtx);
         return wrc == -2 ? -2 : -1;
     }
 
@@ -1383,10 +1511,12 @@ int stream_view_start_watch(const char *stream_key, int native_audio,
         pthread_cond_broadcast(&g_sv.idle_cv);
         pthread_mutex_unlock(&g_sv.mtx);
         if (err && errcap) snprintf(err, errcap, "Could not start the viewer thread");
+        pthread_mutex_unlock(&g_start_mtx);
         return -1;
     }
     pthread_detach(th);
     if (out_sid) *out_sid = sid;
+    pthread_mutex_unlock(&g_start_mtx);
     return 0;
 }
 
@@ -1407,26 +1537,35 @@ void stream_view_stop_watch(uint32_t sid) {
 int stream_view_info_json_alloc(char **out) {
     if (!out) return -1;
     *out = NULL;
-    json j = json::object();
-    pthread_mutex_lock(&g_sv.mtx);
-    j["active"] = g_sv.running ? true : false;
-    j["state"] = g_sv.state;
-    j["sid"] = g_sv.sid;
-    j["key"] = g_sv.key;
-    j["name"] = g_sv.name;
-    j["error"] = g_sv.error;
-    j["ready"] = (g_sv.running && g_sv.info_ready && !g_sv.vinit.empty()) ? true : false;
-    j["codec"] = g_sv.codec;
-    j["width"] = g_sv.width;
-    j["height"] = g_sv.height;
-    j["audio"] = g_sv.audio_ready ? true : false;
-    pthread_mutex_unlock(&g_sv.mtx);
-    std::string s = j.dump();
-    char *buf = (char *)malloc(s.size() + 1);
-    if (!buf) return -1;
-    memcpy(buf, s.c_str(), s.size() + 1);
-    *out = buf;
-    return (int)s.size();
+    try {
+        json j = json::object();
+        pthread_mutex_lock(&g_sv.mtx);
+        try {
+            j["active"] = g_sv.running ? true : false;
+            j["state"] = g_sv.state;
+            j["sid"] = g_sv.sid;
+            j["key"] = g_sv.key;
+            j["name"] = g_sv.name;
+            j["error"] = g_sv.error;
+            j["ready"] = (g_sv.running && g_sv.info_ready && !g_sv.vinit.empty()) ? true : false;
+            j["codec"] = g_sv.codec;
+            j["width"] = g_sv.width;
+            j["height"] = g_sv.height;
+            j["audio"] = g_sv.audio_ready ? true : false;
+        } catch (...) {
+            pthread_mutex_unlock(&g_sv.mtx);
+            throw;
+        }
+        pthread_mutex_unlock(&g_sv.mtx);
+        std::string s = j.dump();
+        char *buf = (char *)malloc(s.size() + 1);
+        if (!buf) return -1;
+        memcpy(buf, s.c_str(), s.size() + 1);
+        *out = buf;
+        return (int)s.size();
+    } catch (const std::exception &) {
+        return -1;
+    }
 }
 
 void stream_view_http_stream(int fd, int audio) {
@@ -1448,11 +1587,25 @@ void stream_view_http_stream(int fd, int audio) {
     if (audio) {
         if (g_sv.audio_client) { pthread_mutex_unlock(&g_sv.mtx); send_http_error(fd, 503, "Audio viewer already connected.\n"); return; }
         g_sv.audio_client = 1;
-        init = g_sv.ainit;
+        try {
+            init = g_sv.ainit;
+        } catch (const std::bad_alloc &) {
+            g_sv.audio_client = 0;
+            pthread_mutex_unlock(&g_sv.mtx);
+            send_http_error(fd, 503, "Out of memory preparing the audio player.\n");
+            return;
+        }
     } else {
         if (g_sv.video_client) { pthread_mutex_unlock(&g_sv.mtx); send_http_error(fd, 503, "Video viewer already connected.\n"); return; }
         g_sv.video_client = 1;
-        init = g_sv.vinit;
+        try {
+            init = g_sv.vinit;
+        } catch (const std::bad_alloc &) {
+            g_sv.video_client = 0;
+            pthread_mutex_unlock(&g_sv.mtx);
+            send_http_error(fd, 503, "Out of memory preparing the video player.\n");
+            return;
+        }
     }
     g_sv.clients_started = 1;
     g_sv.clients_active++;
@@ -1465,7 +1618,8 @@ void stream_view_http_stream(int fd, int audio) {
         "Content-Type: %s\r\n"
         "Cache-Control: no-store\r\n"
         "Transfer-Encoding: chunked\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\n"
         "Connection: close\r\n\r\n",
         ctype);
     int ok = send_all(fd, hdr, (size_t)hlen);

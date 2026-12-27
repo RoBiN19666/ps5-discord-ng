@@ -187,3 +187,26 @@ uint32_t presence_focused_app_id(void) {
     memcpy(&id, st, 4);
     return id;
 }
+
+int presence_system_ui_overlaid(void) {
+    static int (*get_status)(void *out) = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        int res = 0;
+        int h = sceKernelLoadStartModule("/system/common/lib/libSceSystemService.sprx",
+                                        0, NULL, 0, NULL, &res);
+        if (h >= 0)
+            get_status = (int (*)(void *))kernel_dynlib_resolve(
+                getpid(), (uint32_t)h, "rPo6tV8D9bM"); /* sceSystemServiceGetStatus */
+    }
+    if (!get_status) return -1;
+    /* SceSystemServiceStatus begins with int32 eventNum, then
+     * isSystemUiOverlaid at +4 and isInBackgroundExecution at +5. The record
+     * is 134 bytes; pass a larger zeroed buffer as callers do elsewhere. */
+    uint8_t st[256];
+    memset(st, 0, sizeof(st));
+    if (get_status(st) != 0) return -1;
+    if (st[4] > 1) return -1;
+    return st[4];
+}

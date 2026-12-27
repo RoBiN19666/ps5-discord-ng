@@ -7,10 +7,12 @@ typedef struct {
     uint8_t *p;
     size_t len;
     size_t cap;
+    int failed;
 } buf_t;
 
 static int buf_reserve(buf_t *b, size_t add) {
-    if (add > (size_t)-1 - b->len) return -1;
+    if (!b || b->failed) return -1;
+    if (add > (size_t)-1 - b->len) { b->failed = 1; return -1; }
     size_t need = b->len + add;
     if (need <= b->cap) return 0;
     size_t cap = b->cap ? b->cap : 4096;
@@ -19,13 +21,14 @@ static int buf_reserve(buf_t *b, size_t add) {
         cap *= 2;
     }
     uint8_t *np = (uint8_t *)realloc(b->p, cap);
-    if (!np) return -1;
+    if (!np) { b->failed = 1; return -1; }
     b->p = np;
     b->cap = cap;
     return 0;
 }
 
 static int buf_put(buf_t *b, const void *data, size_t n) {
+    if (!b || b->failed) return -1;
     if (buf_reserve(b, n) != 0) return -1;
     memcpy(b->p + b->len, data, n);
     b->len += n;
@@ -33,6 +36,7 @@ static int buf_put(buf_t *b, const void *data, size_t n) {
 }
 
 static int buf_zero(buf_t *b, size_t n) {
+    if (!b || b->failed) return -1;
     if (buf_reserve(b, n) != 0) return -1;
     memset(b->p + b->len, 0, n);
     b->len += n;
@@ -58,6 +62,7 @@ static int buf_u64(buf_t *b, uint64_t v) {
 }
 
 static void buf_patch_u32(buf_t *b, size_t off, uint32_t v) {
+    if (!b || b->failed || off > b->len || b->len - off < 4) return;
     b->p[off + 0] = (uint8_t)(v >> 24);
     b->p[off + 1] = (uint8_t)(v >> 16);
     b->p[off + 2] = (uint8_t)(v >> 8);
@@ -72,6 +77,7 @@ static size_t box_begin(buf_t *b, const char type[4]) {
 }
 
 static void box_end(buf_t *b, size_t off) {
+    if (!b || b->failed) return;
     buf_patch_u32(b, off, (uint32_t)(b->len - off));
 }
 
@@ -351,7 +357,7 @@ static int finish_init(buf_t *b, int video, const void *a, size_t alen,
         write_audio_trak(b, sample_rate, channels);
     write_mvex(b, 1);
     box_end(b, moov);
-    if (b->len == 0) return -1;
+    if (b->failed || b->len == 0) return -1;
     *out = b->p;
     *out_len = b->len;
     b->p = NULL;
@@ -415,7 +421,7 @@ static int write_moof(buf_t *b, uint64_t dts, uint32_t duration, uint32_t size,
     box_end(b, traf);
     box_end(b, moof);
     if (data_off_pos) *data_off_pos = off_pos;
-    return 0;
+    return b->failed ? -1 : 0;
 }
 
 static int finish_fragment(const uint8_t *payload, size_t len,
@@ -426,12 +432,19 @@ static int finish_fragment(const uint8_t *payload, size_t len,
     *out_len = 0;
     buf_t b = {0};
     size_t pos = 0;
-    write_moof(&b, dts, duration, (uint32_t)len, flags, seq, 0, &pos);
+    if (write_moof(&b, dts, duration, (uint32_t)len, flags, seq, 0, &pos) != 0) {
+        free(b.p);
+        return -1;
+    }
     uint32_t offset = (uint32_t)(b.len + 8); /* mdat box header */
     buf_patch_u32(&b, pos, offset);
     size_t mdat = box_begin(&b, "mdat");
-    if (buf_put(&b, payload, len) != 0) { free(b.p); return -1; }
+    if (buf_put(&b, payload, len) != 0 || b.failed) { free(b.p); return -1; }
     box_end(&b, mdat);
+    if (b.failed) {
+        free(b.p);
+        return -1;
+    }
     *out = b.p;
     *out_len = b.len;
     return 0;

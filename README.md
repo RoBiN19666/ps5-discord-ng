@@ -66,7 +66,7 @@ Download the latest `ps5-discord-ng.elf` from [GitHub Releases](https://github.c
 4. When launched at the Home screen, `ps5-discord-ng.elf` reloads the PS5 UI automatically so the **Go Live** button appears right away. (If you launched it while a game was running, click **Reload PS5 UI** on `http://<ps5-ip>:8099/` or sign out and back in once.) Then open **Game Base → Discord** and join a voice channel.
 
 > [!NOTE]
-> After signing in or rebooting, wait until `http://<ps5-ip>:8099/` shows your Discord account as connected (not **Connecting to Discord…**) before joining voice. The payload's Go Live gateway must finish its own Discord IDENTIFY first; the native voice token is held until then so the early voice join cannot kick the gateway. If the native **Voice Chat** panel does not show **Go Live** / **Watch**, click **Reload PS5 UI** once while the payload is running and reopen the Voice Chat panel. The log should show `DYNAMICALLY PATCHED NPXS40036`.
+> After signing in or rebooting, wait until `http://<ps5-ip>:8099/` shows your Discord account as connected (not **Connecting to Discord…**) before joining voice. The payload and the PS5's own Discord client coordinate their gateway IDENTIFY: if the native client asks first, the payload waits for it to become READY; if the payload already sent IDENTIFY, the native token is held only briefly (up to 5 s, using `sceKernelUsleep` when it resolves, with a paused fallback). If the native **Voice Chat** panel does not show **Go Live** / **Watch**, click **Reload PS5 UI** once while the payload is running and reopen the Voice Chat panel. The log should show `DYNAMICALLY PATCHED NPXS40036`.
 
 > [!IMPORTANT]
 > **Updating the payload:** replacing `ps5-discord-ng.elf` does not replace the copy already running in memory. After installing a new build, a **full console reboot** is the reliable way to apply it. Re-running the ELF through the exploit loader is not always enough: hooks/caves left in the still-running SceShellUI/SceDiscordDaemon can leave Go Live unable to start until the next reboot. The **Reload PS5 UI** button only restarts SceShellUI and re-hooks the currently running payload; it does not load a new ELF.
@@ -97,6 +97,9 @@ From `http://<ps5-ip>:8099/` you can control Discord voice without opening the c
 - **Leave** ends the current call, and **Refresh chats** reloads the DM/group list after you create a new chat on Discord.
 
 New group DMs themselves are created in Discord; the web card starts and joins their voice call. The web call controls work through the native PS5 Discord daemon.
+
+> [!NOTE]
+> The web panel has no LAN password by design, so any device on your local network can control it. Open it by the console IP (`http://<ps5-ip>:8099/`); the server rejects arbitrary `Host` names (DNS rebinding) and cross-origin state changes. The sign-in/setup page uses the same Host/CSRF rules. Scripts that call a state-changing `/api/*` endpoint must be `POST` and include `X-DNG-CSRF: 1`. Do not expose port 8099 to the internet or to untrusted networks.
 
 ### Voice Overlay
 
@@ -135,18 +138,18 @@ Watch friends' Discord Go Live streams either **natively on the PS5** or **in a 
 **Fully on the PS5 (experimental)**
 
 - **Start watching:** Open the native Discord **Voice Chat** panel (Game Base) and open the **Go Live** button (its tooltip is now **Go Live & Streams**). The top of that menu lists friends live in your current voice channel as **Watch: Name**, with **Stop watching** when a watch is active. The Watch entry for the stream already being watched is hidden; other live streams in the call remain selectable. If the payload was launched while a DM/group call stream was already running, the Go Live menu asks Discord for the existing call state (OP 13) and should show the stream within a second or two. If the streamer stops, the watch closes itself after 5 seconds without video and clears the PiP/Stop watching entry. No phone or PC is needed to start the watch.
-- **Video:** the PS5 decodes H.264 natively and feeds the picture to the ShellUI overlay over the game or Home screen. It uses `libSceVideodec2` when the process has enough direct memory; otherwise it uses the bundled Edge264 CPU decoder (needed for payload processes, whose direct-memory budget is 0). **Stream Window Size** has **Full Screen** as well as Small/Medium/Large PiP; the software decoder path sends a 1280×720 image for Full Screen. The 27j high-rate image attempt and 27i 4-thread setting were rolled back as a precaution after the console freeze; 27o keeps the conservative 2-thread path, raises the image cap to 10 fps, adds automatic watch stop, discovers already-running calls, and keeps a double-buffered PiP (the active frame is drawn on top). A full-motion full-screen player also runs in the browser below.
+- **Video:** the PS5 decodes H.264 natively and feeds the picture to the ShellUI overlay over the game or Home screen. It uses `libSceVideodec2` when the process has enough direct memory; otherwise it uses the bundled Edge264 CPU decoder (needed for payload processes, whose direct-memory budget is 0). **Stream Window Size** has **Full Screen** as well as Small/Medium/Large PiP; the software decoder path sends a 1280×720 image for Full Screen. The 27j high-rate image attempt and 27i 4-thread setting were rolled back as a precaution after the console freeze; 27p keeps the conservative 2-thread path, the 10 fps image cap, automatic watch stop, call-stream discovery, and the double-buffered PiP (with a load-timeout fallback if the overlay's Image never reports `onLoad`). A full-motion full-screen player also runs in the browser below.
 - **Audio:** for a watch started from the PS5 menu, Opus is decoded with `libopus` and played through PS5 audio output (`libSceAudioOut`), so the sound comes from the console/TV. A watch started from the browser still decodes the PiP natively but leaves audio in the browser, avoiding double audio.
 - **Controls:** the **Voice Overlay** menu has **Stream PiP: On/Off**, **Stream PiP Corner**, **Stream Window Size**, **Stream Volume** and **Mute Stream**. The same settings are in the web panel under **Voice overlay**. Volume/mute controls the native PS5 audio and the browser player.
-- **Stop:** **Go Live → Stop watching**, or `POST /api/watch/stop`.
-- **Limits:** the system overlay is still an image path (JPEG frames, not a native video surface), even in Full Screen mode. 27o uses a 10 fps image cap (with double buffering) and 2 Edge264 CPU threads as a precaution after the 27i freeze; 24–60 fps is not currently available. The 27n log showed only about 6 frames/second arriving at the receiver with almost no sequence gaps, so the source/SFU is currently the limiting factor; 27i showed the same pattern at ~1.5 fps. A 1080p VideoDec2 decoder needs roughly 110 MiB for its GPU workspace alone; when the payload process has less direct memory (it reports 0 in a payload), 27o selects Edge264 automatically and leaves AGC/VideoDec2 untouched. Native setup is logged as `[native]` lines in `discord-ng.log` (including `direct memory pool`, `software H.264 decoder selected` and Edge264 errors); video RTP statistics are logged as `[watch] rtp stats: ...`. If native decode is unavailable, use the browser viewer and its **Show on PS5** relay. A true native video surface is a separate app-level project; the current ShellUI overlay does not expose one.
+- **Stop:** **Go Live → Stop watching**, the **Stop watching** button in the web panel's **Watch streams** card, the **Stop** button in the browser viewer, or `POST /api/watch/stop`.
+- **Limits:** the system overlay is still an image path (JPEG frames, not a native video surface), even in Full Screen mode. 27p uses a 10 fps image cap (with double buffering) and 2 Edge264 CPU threads as a precaution after the 27i freeze; 24–60 fps is not currently available. The 27n log showed only about 6 frames/second arriving at the receiver with almost no sequence gaps, so the source/SFU is currently the limiting factor; 27i showed the same pattern at ~1.5 fps. A 1080p VideoDec2 decoder needs roughly 110 MiB for its GPU workspace alone; when the payload process has less direct memory (it reports 0 in a payload), 27p selects Edge264 automatically and leaves AGC/VideoDec2 untouched. Native setup is logged as `[native]` lines in `discord-ng.log` (including `direct memory pool`, `software H.264 decoder selected` and Edge264 errors); video RTP statistics are logged as `[watch] rtp stats: ...`. If native decode is unavailable, use the browser viewer and its **Show on PS5** relay. A true native video surface is a separate app-level project; the current ShellUI overlay does not expose one. **Threat model:** with Stream PiP **On**, the native H.264 path decodes the streamer's bitstream inside the payload process (Edge264 fallback). If you do not trust the streamer, turn **Stream PiP Off** and watch in the browser: the browser decodes in its own sandbox, and the payload then does not feed H.264 to the native decoder.
 
 **In a phone/PC browser**
 
 - **Where to watch:** Open `http://<ps5-ip>:8099/` and look at **Watch streams**. Friends live in your current voice channel appear there with a **Watch** button. The viewer opens at `/watch?key=<stream key>`.
 - **Browser support:** Use a browser with Media Source Extensions, H.264 decoding and Opus in MP4 (Chrome or Edge recommended). If Opus-in-MP4 is unavailable, the viewer plays video only.
 - **If playback stalls after Tap to play:** the viewer hides the browser's native progress bar/controls. It no longer seeks on every updateend; after 3 seconds without progress it skips to the newest buffered video edge instead of waiting for an old gap to fill, and drops a stalled audio track if the target position is not buffered. The server reports whether the stream actually carries audio; when it does not, the viewer goes video-only automatically. **Watch without sound** is still available as a manual video-only reload.
-- **Full-screen playback:** The full-motion full-screen player runs in the browser. The native PS5 overlay supports both PiP and a Full Screen size up to 10 fps; in Full Screen, press the PS button — the overlay hides when the system UI takes controller focus, so Game Base and the **Stream Window Size / Stop watching** controls are reachable. If the controller-focus log lines are missing and the image still covers the UI, report that; the next fallback is a controller-button exit. If the native decoder is available, the browser-started watch automatically gets the native PS5 overlay as well.
+- **Full-screen playback:** The full-motion full-screen player runs in the browser. The native PS5 overlay supports PiP and a Full Screen size up to 10 fps. In 27p the native overlay asks PS5 `sceSystemServiceGetStatus` whether the **system UI is overlaid** (Control Center / Game Base). While it is, Full Screen hides itself, so the PS button opens the menu above the stream and **Stream Window Size / Stop watching** stay reachable; a small `PS button: Game Base / Stop` hint is drawn while Full Screen is visible. If the status cannot be read, or the system UI has not been observed yet in this payload run, the overlay deliberately falls back to **Large PiP** rather than risk covering the menu. Log lines `[ui] system UI overlaid=1` / `=0` confirm the detection; `[ui] system UI status unavailable` means it is using the safe fallback. If the native decoder is available, the browser-started watch automatically gets the native PS5 overlay as well.
 - **Browser PiP:** Press **PiP** in the viewer to put the player in the browser's floating picture-in-picture window. The OS lets you drag it to any corner.
 - **Fallback relay:** if the native decoder is not available, the viewer's **Show on PS5** button sends small JPEG frames from the browser to the PS5 PiP. The button is disabled automatically while the native PS5 PiP is active. The browser tab must stay open for the relay.
 - **UDP discovery retry:** if starting a watch fails with `UDP IP discovery failed`, press **Try again** after a short pause. The payload retries IP discovery for several seconds and then with a fresh UDP socket; persistent failures usually point to UDP/NAT filtering or a Discord SFU that is not answering.
@@ -195,7 +198,7 @@ Watch friends' Discord Go Live streams either **natively on the PS5** or **in a 
 
 - The native Discord **Voice Chat** panel now starts watches from the top of the **Go Live** menu (**Watch: Name** / **Stop watching**); **Voice Overlay → Stream PiP** turns the PiP on/off and chooses its corner and size. Make sure **Stream PiP** is **On**.
 - If the native decoder is available, the PS5 feeds the PiP itself; no phone is needed. The browser's **Show on PS5** button is only the fallback. Check for `[native]` lines in `discord-ng.log` (setup errors, `H.264 hardware decoder ready`, `PS5 audio output ready`).
-- Up to about 10 fps is expected from the ShellUI image overlay, even though the stream is decoded at full rate. 27o double-buffers the image and draws the active frame on top so the loading slot cannot cover it; if RNPS `Image` does not fire `onLoad` on the console, the picture can freeze and the single-image path must be used. The 27n log showed the source/SFU delivering about 6 fps, so the cap alone cannot guarantee 10. The browser player stays smooth at full frame rate.
+- Up to about 10 fps is expected from the ShellUI image overlay, even though the stream is decoded at full rate. 27p double-buffers the image and draws the active frame on top so the loading slot cannot cover it. If RNPS `Image` does not fire `onLoad` on the console, a 350 ms fallback activates the frame instead of freezing on the first one; check `[pip] HTTP JPEG frames=` in the log to confirm that new JPEGs are being requested. The 27n log showed the source/SFU delivering about 6 fps, so the cap alone cannot guarantee 10. The browser player stays smooth at full frame rate.
 - If the PS5 PiP still does not appear, confirm the voice overlay is supported on your firmware (`http://<ps5-ip>:8099/api/overlay` returns `"supported": true` and `"native_available": true`). Successful native frames are logged as `[native] PS5 decoder is feeding the PiP`; fallback relay frames are logged as `[pip]`.
 - To stop it, use **Go Live → Stop watching** (or **Hide from PS5** / close the tab if using the browser fallback). A PS5-started watch keeps going until stopped; a browser-started watch stops when its tab closes.
 
@@ -247,11 +250,22 @@ Watch friends' Discord Go Live streams either **natively on the PS5** or **in a 
 <details>
 <summary><b>How do I build it myself?</b></summary>
 
-Requires WSL / Linux with [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sdk) and `clang` / `ld.lld`.
+You need Linux or WSL with `clang`, `ld.lld`, CMake, `git` and `python3`. See [DEPENDENCIES.md](DEPENDENCIES.md) for versions.
 
-```bash
-wsl -e bash src/build_payload.sh
-```
+1. Install [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) to `~/ps5-payload-sdk`, or set `PS5_PAYLOAD_SDK` to where it is. Firmware 14.23 and newer needs a version newer than v0.50, built from source.
+2. Build the libraries. You only need to do this once:
+
+   ```bash
+   bash probes/build_dave_test.sh
+   ```
+
+   The libraries install to `~/dave-ps5-test/prefix`. Set `DAVE_PREFIX` when running `src/build_payload.sh` if you keep them elsewhere.
+
+3. Build the payload:
+
+   ```bash
+   bash src/build_payload.sh
+   ```
 
 The unified payload is written to `out/ps5-discord-ng.elf`. To rebuild the embedded Hermes HBC deltas (requires stock `NPXS40036.hbc` dumps), run:
 
@@ -281,9 +295,11 @@ assets/         README banner and on-console screenshots
 
 ## Credits
 
-- **PS5 homebrew community** — [ps5-payload-sdk](https://github.com/ps5-payload-dev/ps5-payload-sdk) and the toolchain this project builds with.
-- **Discord** — open-source [libdave](https://github.com/discord/libdave) (DAVE E2EE protocol) and [mlspp](https://github.com/cisco/mlspp).
+- **PS5 homebrew community** — [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) and the toolchain this project builds with.
+- **Discord** — open-source [libdave](https://github.com/discord/libdave) (DAVE E2EE protocol).
+- **Open-source libraries** — [mlspp](https://github.com/cisco/mlspp), [BoringSSL](https://github.com/google/boringssl), [nlohmann/json](https://github.com/nlohmann/json) and [Opus](https://github.com/xiph/opus). See [DEPENDENCIES.md](DEPENDENCIES.md) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
 - **Edge264** by Thibault Raffaillac — the bundled software H.264 decoder used when a payload process has no direct memory, under the BSD-3-Clause license (see `third_party/edge264/LICENSE_BSD.txt`).
+- **stb_image_write** by Sean Barrett — public-domain/MIT JPEG writer bundled at `stream/stb_image_write.h`.
 - **Ko-fi supporters** — thank you for [supporting development](https://ko-fi.com/geodox). You keep this project going.
 - **Testers** — everyone who tried beta builds on their own console and sent logs in [issues](https://github.com/geodox/ps5-discord-ng/issues) or on [Discord](https://discord.gg/VEAsPEMkYg). Every fix here started with one of your reports.
 
@@ -291,6 +307,4 @@ This is an independent, unofficial community homebrew project. It is not affilia
 
 ## License
 
-Released under the MIT license — see [LICENSE](LICENSE).
-Bundled third-party components keep their own licenses; Edge264 is BSD-3-Clause
-(`third_party/edge264/LICENSE_BSD.txt`).
+The source code in this repository is under the [MIT License](LICENSE). The released `ps5-discord-ng.elf` includes GPLv3+ code from the PS5 Payload SDK, so the binary is distributed under the [GNU GPL v3](licenses/GPL-3.0.txt). See [DEPENDENCIES.md](DEPENDENCIES.md) for everything it's built with. Bundled third-party components keep their own licenses; Edge264 is BSD-3-Clause (`third_party/edge264/LICENSE_BSD.txt`) and stb_image_write is public-domain/MIT.

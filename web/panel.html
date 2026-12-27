@@ -200,6 +200,10 @@ footer a:hover,.link:hover{color:var(--text)}
   <section class="card">
     <h2>Watch streams</h2>
     <div class="muted" id="watchHint">Join a voice channel or call to watch friends' streams.</div>
+    <div id="watchActive" class="hidden" style="display:flex;align-items:center;gap:10px;margin-top:10px">
+      <div class="muted" id="watchActiveText" style="flex:1;min-width:0"></div>
+      <button class="btn btn-quiet btn-sm" id="btnWatchStop" style="flex:none">Stop watching</button>
+    </div>
     <div id="streamList" style="margin-top:10px"></div>
     <div class="livelist hidden" id="otherLive"></div>
   </section>
@@ -287,6 +291,17 @@ footer a:hover,.link:hover{color:var(--text)}
   </footer>
 </div>
 <script>
+/* The API deliberately has no LAN password, but it rejects state-changing
+ * requests without this header. A cross-origin page cannot add it because the
+ * server grants no CORS access. */
+const __dngFetch = window.fetch.bind(window);
+window.fetch = (input, init) => {
+  const opts = Object.assign({}, init || {});
+  const headers = new Headers(opts.headers || {});
+  headers.set('X-DNG-CSRF', '1');
+  opts.headers = headers;
+  return __dngFetch(input, opts);
+};
 const $ = id => document.getElementById(id);
 const PRESETS = [[1280,720,30,5000000],[1280,720,60,8000000],[1920,1080,30,8000000],[1920,1080,60,10000000],[1280,720,30,2500000],[2560,1440,60,15000000],[3840,2160,60,20000000],[2560,1440,30,10000000],[3840,2160,30,15000000]];
 let guilds = [], dms = [], chLoaded = false, channelsBusy = false, vcReady = false, last = null, inited = false, ovPos = 'topRight';
@@ -331,13 +346,21 @@ function renderStreams(d) {
   const cur = (d.streams || []).filter(s => s.current);
   const other = (d.streams || []).filter(s => !s.current);
   const sig = JSON.stringify([d.in_voice, cur.map(s => [s.key, s.name]),
-    other.map(s => [s.key, s.name, channelLabel(s.guild_id, s.channel_id)])]);
+    other.map(s => [s.key, s.name, channelLabel(s.guild_id, s.channel_id)]),
+    !!d.watch_key, d.watch_state, d.watch_error]);
   if (sig === lastStreamsSig) return;
   lastStreamsSig = sig;
 
   $('watchHint').textContent = !d.in_voice
     ? "Join a voice channel or call to watch friends' streams."
     : (cur.length ? 'Live in your voice channel or call:' : 'Nobody is live in your voice channel or call right now.');
+  const active = !!d.watch_key;
+  $('watchActive').classList.toggle('hidden', !active);
+  if (active) {
+    const states = ['', 'Starting watch…', 'Watching now', 'Watch ended', 'Watch error'];
+    $('watchActiveText').textContent = (d.watch_error && d.watch_state === 4)
+      ? d.watch_error : (states[d.watch_state] || 'Watch session');
+  }
   const list = $('streamList');
   list.innerHTML = '';
   for (const s of cur) {
@@ -476,7 +499,8 @@ async function loadChannels(force) {
   channelsBusy = true;
   let d = null;
   try {
-    const r = await fetch('/api/channels' + (force ? '?refresh=1' : ''), {cache:'no-store'});
+    const r = await fetch('/api/channels' + (force ? '?refresh=1' : ''),
+      force ? {method:'POST', cache:'no-store'} : {cache:'no-store'});
     if (r.ok) d = await r.json();
   } catch (e) {}
   if (!d) { channelsBusy = false; return; }
@@ -607,6 +631,13 @@ $('btnDmJoin').onclick = async () => {
   refresh();
 };
 $('btnRefreshChats').onclick = () => loadChannels(true);
+$('btnWatchStop').onclick = async () => {
+  $('btnWatchStop').disabled = true;
+  await post('/api/watch/stop');
+  lastStreamsSig = '';
+  loadStreams();
+  setTimeout(() => { $('btnWatchStop').disabled = false; }, 500);
+};
 async function reloadShellUi(b) {
   b.disabled = true; b.textContent = 'Reloading…';
   try {

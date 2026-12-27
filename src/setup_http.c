@@ -15,6 +15,8 @@
 #include "vault.h"
 #include "version.h"
 #include "web_setup.h"
+#include "http_guard.h"
+#include "stream_json_util.h"
 
 typedef struct notify_request { char u[45]; char message[3075]; } notify_request_t;
 int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
@@ -47,19 +49,52 @@ static void get_lan_ip(char *out, size_t cap) {
 static void send_http(int fd, const char *status, const char *ctype, const char *body) {
     char hdr[256];
     int hlen = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n"
+        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+        "Content-Security-Policy: frame-ancestors 'none'\r\n\r\n",
         status, ctype, strlen(body));
     (void)send(fd, hdr, (size_t)hlen, 0);
     (void)send(fd, body, strlen(body), 0);
 }
 
-static void json_escape(const char *in, char *out, size_t cap) {
-    size_t o = 0;
-    for (const char *p = in; *p && o + 2 < cap; p++) {
-        if (*p == '"' || *p == '\\') out[o++] = '\\';
-        if ((unsigned char)*p >= 0x20) out[o++] = *p;
+static int setup_request_guard(int fd, const char *req, const char *method) {
+    const char *head = strstr(req, "\r\n\r\n");
+    if (!head) {
+        send_http(fd, "400 Bad Request", "text/plain", "Malformed request.\n");
+        return -1;
     }
-    out[o] = '\0';
+    char host[128];
+    if (!header_value(req, head, "Host", host, sizeof(host))) {
+        send_http(fd, "400 Bad Request", "text/plain", "Missing Host header.\n");
+        return -1;
+    }
+    if (!host_is_local(fd, host)) {
+        static const char msg[] =
+            "Open the sign-in page using the console's IP address, e.g. http://192.168.x.x:8099/.\n";
+        send_http(fd, "403 Forbidden", "text/plain", msg);
+        return -1;
+    }
+    int unsafe = strcmp(method, "GET") != 0 &&
+                 strcmp(method, "HEAD") != 0 &&
+                 strcmp(method, "OPTIONS") != 0;
+    if (unsafe) {
+        char val[16];
+        int ok = header_value(req, head, "X-DNG-CSRF", val, sizeof(val)) &&
+                 strcmp(val, "1") == 0;
+        if (!ok) {
+            char ignored[8];
+            int has_origin = header_value(req, head, "Origin", ignored, sizeof(ignored));
+            int has_referer = header_value(req, head, "Referer", ignored, sizeof(ignored));
+            int has_fetch = header_value(req, head, "Sec-Fetch-Site", ignored, sizeof(ignored));
+            if (!(peer_is_loopback(fd) && !has_origin && !has_referer && !has_fetch)) {
+                fprintf(stderr, "[discord-ng] setup rejected %s without CSRF header\n", method);
+                send_http(fd, "403 Forbidden", "application/json",
+                          "{\"ok\":false,\"error\":\"csrf_required\"}");
+                return -1;
+            }
+        }
+    }
+    return 0;
 }
 
 /* Read one request: headers plus the Content-Length body (a solved CAPTCHA
@@ -147,6 +182,13 @@ int setup_http_run(struct vault_creds *out_creds) {
 
         static char req[24576];
         if (read_request(cli, req, sizeof(req)) <= 0) { close(cli); continue; }
+
+        char method[16] = {0};
+        sscanf(req, "%15s", method);
+        if (setup_request_guard(cli, req, method) != 0) {
+            close(cli);
+            continue;
+        }
 
         if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /index.html", 15) == 0) {
             send_http(cli, "200 OK", "text/html; charset=utf-8", WEB_SETUP_HTML);

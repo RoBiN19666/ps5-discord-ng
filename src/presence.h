@@ -19,6 +19,12 @@ int presence_detect_game(char *tid_out, size_t tid_cap, char *name_out, size_t n
  * the Home screen reports SceShellUI's), or 0 if it can't be read. */
 uint32_t presence_focused_app_id(void);
 
+/* 1 when the PS5 system UI (Control Center / quick menu) is overlaid on top
+ * of the running application, 0 when it is not, -1 when the status query is
+ * unavailable. Used by the native stream overlay so Full Screen can get out of
+ * the way of the system menu. */
+int presence_system_ui_overlaid(void);
+
 #ifdef __cplusplus
 }
 #endif

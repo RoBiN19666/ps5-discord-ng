@@ -76,6 +76,16 @@ input[type=password]{width:100%;background:var(--raised);color:var(--text);borde
 <script>
 const $ = id => document.getElementById(id);
 let lastUrl = '', capKey = '', capSent = false, hcLoad = null;
+/* Only CSRF-protect our own same-origin setup API. Do not override global
+ * fetch: hCaptcha's external script must not get a custom header on its own
+ * cross-origin requests. */
+const apiFetch = (url, opts) => {
+  const o = Object.assign({}, opts || {});
+  const h = new Headers(o.headers || {});
+  h.set('X-DNG-CSRF', '1');
+  o.headers = h;
+  return fetch(url, o);
+};
 
 function show(id, on) { $(id).classList.toggle('hidden', !on); }
 function status(text, cls) { const s = $('status'); s.textContent = text; s.className = cls || ''; }
@@ -93,7 +103,7 @@ function loadHC() {
 }
 
 async function showCaptcha() {
-  const r = await fetch('/api/qr/captcha');
+  const r = await apiFetch('/api/qr/captcha');
   if (!r.ok) return;
   const c = await r.json();
   const k = c.sitekey + '|' + c.rqdata;
@@ -107,7 +117,7 @@ async function showCaptcha() {
   const id = hcaptcha.render('hc', {sitekey:c.sitekey, theme:dark ? 'dark' : 'light', callback: async t => {
     capSent = true; show('capbox', false);
     status('Checking the CAPTCHA with Discord…');
-    await fetch('/api/qr/captcha', {method:'POST', body:t});
+    await apiFetch('/api/qr/captcha', {method:'POST', body:t});
   }});
   if (c.rqdata) hcaptcha.setData(id, {rqdata:c.rqdata});
 }
@@ -116,19 +126,19 @@ async function startQR() {
   lastUrl = ''; capKey = ''; capSent = false;
   status('Connecting to Discord…');
   show('qrbox', false); show('openapp', false); show('steps', false); show('capbox', false);
-  await fetch('/api/qr/start', {method:'POST'});
+  await apiFetch('/api/qr/start', {method:'POST'});
 }
 
 function waitPanel() {
   setTimeout(async () => {
-    try { const r = await fetch('/api/status'); if (r.ok) { location.reload(); return; } } catch (e) {}
+    try { const r = await apiFetch('/api/status'); if (r.ok) { location.reload(); return; } } catch (e) {}
     waitPanel();
   }, 1000);
 }
 
 async function poll() {
   try {
-    const r = await fetch('/api/qr/status');
+    const r = await apiFetch('/api/qr/status');
     if (r.status === 404) { location.reload(); return; }
     const d = await r.json();
     if (d.state !== 7) show('capbox', false);
@@ -157,7 +167,7 @@ async function poll() {
 async function saveManual() {
   const t = $('tok').value.trim();
   if (!t || !$('ack').checked) return;
-  const r = await fetch('/api/manual', {method:'POST', body:t});
+  const r = await apiFetch('/api/manual', {method:'POST', body:t});
   if (r.ok) { status('Saved! Opening the control panel…', 'ok'); waitPanel(); }
 }
 

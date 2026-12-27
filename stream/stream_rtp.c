@@ -719,7 +719,10 @@ int stream_rtp_recv_plain(stream_rtp_t *r, uint8_t *out, size_t cap,
     if (!ok || pt_len < ext) return -1;
     if (cap < base + (pt_len - ext)) return -1;
     memcpy(out, raw, base);
-    if (ext) out[0] = (uint8_t)(out[0] & ~0x10u);
+    /* A zero-length extension still has an X-bit and a 4-byte preamble.
+     * The output starts after that preamble, so the bit must go even when
+     * ext == 0 (otherwise the next parser skips payload bytes as headers). */
+    if (raw[0] & 0x10) out[0] = (uint8_t)(out[0] & ~0x10u);
     memcpy(out + base, body + ext, pt_len - ext);
     *out_len = base + (pt_len - ext);
     if (is_rtcp) *is_rtcp = rtcp;
