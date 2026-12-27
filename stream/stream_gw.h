@@ -148,6 +148,11 @@ int stream_gw_system_ui_seen(void);
  * returns its byte length, or -1 on error. */
 int stream_gw_get_streams_json_alloc(char **out);
 
+/* Copy the live stream that belongs to the current call/channel.
+ * Returns 1 when found, 0 otherwise. */
+int stream_gw_get_current_stream(char *key, size_t keycap,
+                                 char *name, size_t namecap);
+
 /* Set when Discord rejects the saved token with close code 4004.  The watcher
  * consumes it and switches back to the QR sign-in page without needing a
  * restart or a persistent reauth flag. */

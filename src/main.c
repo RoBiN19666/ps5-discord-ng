@@ -45,6 +45,7 @@
 #include "kmem_lock.h"
 #include "libressl_dyn.h"
 #include "presence.h"
+#include "pad_monitor.h"
 #include "setup_http.h"
 #include "syslog_pump.h"
 #include "vault.h"
@@ -1812,6 +1813,7 @@ int main(void) {
         dlog("WARN: Go Live Avcap2 init failed\n");
     }
     stream_native_init();
+    pad_monitor_start();
     stream_http_set_logout_handler(web_logout);
     stream_http_set_reload_ui_handler(web_reload_shellui);
     if (stream_gw_start() == 0) {

@@ -233,6 +233,10 @@ footer a:hover,.link:hover{color:var(--text)}
         <span id="sfxTestMsg" style="margin-left:8px;font-size:12px;color:var(--muted)"></span>
       </div>
       <div class="field" style="margin-top:8px">
+        <button class="btn btn-quiet btn-sm" id="notifTest" type="button">Test stream notification</button>
+        <span id="notifTestMsg" style="margin-left:8px;font-size:12px;color:var(--muted)"></span>
+      </div>
+      <div class="field" style="margin-top:8px">
         <span class="lbl" style="display:block;font-size:13px;color:var(--muted);margin-bottom:6px">Position</span>
         <div class="corners" id="corners">
           <button class="corner" data-pos="topLeft" aria-pressed="false"><span>Top left</span></button>
@@ -682,6 +686,16 @@ $('sfxTest').onclick = async () => {
   } catch (e) {}
   $('sfxTestMsg').textContent = j.ok ? 'Played' : (j.error || 'Failed');
   setTimeout(() => { $('sfxTest').disabled = false; $('sfxTestMsg').textContent = ''; }, 1800);
+};
+$('notifTest').onclick = async () => {
+  $('notifTest').disabled = true;
+  let j = {};
+  try {
+    const r = await fetch('/api/notify/resend', {method:'POST'});
+    j = await r.json();
+  } catch (e) {}
+  $('notifTestMsg').textContent = j.ok ? 'Sent' : 'No live stream';
+  setTimeout(() => { $('notifTest').disabled = false; $('notifTestMsg').textContent = ''; }, 2200);
 };
 for (const id of ['ovEn', 'ovSelf', 'ovChat', 'ovSfx', 'ovPip']) $(id).onchange = saveOverlay;
 for (const c of document.querySelectorAll('#corners .corner')) c.onclick = () => { setCorner(c.dataset.pos); saveOverlay(); };

@@ -2,6 +2,8 @@
 #include "stream_gw.h"
 #include "stream_native.h"
 #include "stream_pip.h"
+#include "stream_notify.h"
+#include "pad_monitor.h"
 #include "stream_json_util.h"
 #include "http_guard.h"
 #include "stream_view.h"
@@ -595,6 +597,26 @@ static void handle_client(int cfd) {
         send_http(cfd, 204, "text/plain", "", 0);
     } else if (strcmp(path, "/api/noop") == 0) {
         send_http(cfd, 200, "application/json", "{}", 2);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/notify/resend") == 0) {
+        char key[192] = {0}, name[128] = {0};
+        if (!stream_gw_get_current_stream(key, sizeof(key), name, sizeof(name))) {
+            send_http(cfd, 409, "application/json", "{\"ok\":false}", 12);
+            close(cfd);
+            return;
+        }
+        stream_notify_stream_started(name, key);
+        slog("[notify] resent Watch notification for key=%s\n", key);
+        send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
+        close(cfd);
+        return;
+    } else if (strcmp(method, "GET") == 0 && strncmp(path, "/api/clientlog", 14) == 0 &&
+               (path[14] == '\0' || path[14] == '?')) {
+        char msg[240] = {0};
+        parse_qstr(path, "m", msg, sizeof(msg));
+        if (msg[0]) slog("[client] %s\n", msg);
+        send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
+        close(cfd);
+        return;
     } else if (strcmp(method, "GET") == 0 && strncmp(path, "/api/notify/watch", 17) == 0 &&
                (path[17] == '\0' || path[17] == '?')) {
         char tok[32] = {0}, key[192] = {0};
@@ -791,10 +813,12 @@ static void handle_client(int cfd) {
             int mlen = snprintf(meta, sizeof(meta),
                                 "{\"seq\":%u,\"system_ui\":%s,\"system_ui_known\":%s,"
                                 "\"system_ui_seen\":%s,\"width\":%d,\"height\":%d,"
-                                "\"name\":\"%s\"}",
+                                "\"pad_ps_seq\":%u,\"pad_menu\":%s,\"name\":\"%s\"}",
                                 stream_pip_seq(), sysui == 1 ? "true" : "false",
                                 sysui >= 0 ? "true" : "false",
-                                seen ? "true" : "false", pip_w, pip_h, jname);
+                                seen ? "true" : "false", pip_w, pip_h,
+                                pad_monitor_ps_seq(),
+                                pad_monitor_ps_menu_open() ? "true" : "false", jname);
             if (mlen > 0) send_json_snprintf(cfd, 200, meta, sizeof(meta), mlen);
             else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
         } else {
@@ -1101,7 +1125,8 @@ static void handle_client(int cfd) {
             "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\",\"pip_zoom\":%d,"
             "\"volume\":%d,\"muted\":%s,\"native_available\":%s,\"native_pip\":%s,"
             "\"native_audio\":%s,\"focus_seq\":%u,\"focus_app\":%u,\"game_app\":%u,"
-            "\"system_ui\":%s,\"system_ui_known\":%s,\"system_ui_seen\":%s}",
+            "\"system_ui\":%s,\"system_ui_known\":%s,\"system_ui_seen\":%s,"
+            "\"pad_ps_seq\":%u,\"pad_buttons\":%u,\"pad_menu\":%s}",
             ov_sup ? "true" : "false",
             snap_enabled ? "true" : "false", snap_pos,
             snap_show_self ? "true" : "false", snap_chat ? "true" : "false",
@@ -1117,7 +1142,9 @@ static void handle_client(int cfd) {
             stream_gw_game_app_id(),
             sysui == 1 ? "true" : "false",
             sysui >= 0 ? "true" : "false",
-            stream_gw_system_ui_seen() ? "true" : "false");
+            stream_gw_system_ui_seen() ? "true" : "false",
+            pad_monitor_ps_seq(), pad_monitor_buttons(),
+            pad_monitor_ps_menu_open() ? "true" : "false");
         free(live);
         send_json_snprintf(cfd, 200, resp, sizeof(resp), rlen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/reload_shellui") == 0) {

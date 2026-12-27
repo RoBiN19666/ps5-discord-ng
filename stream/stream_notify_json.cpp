@@ -47,8 +47,8 @@ extern "C" int stream_notify_build_json(const char *name, const char *stream_key
 
         json actions = json::array();
         if (token_full && *token_full) {
-            std::string url = "http://127.0.0.1:8099/api/notify/watch?t=" +
-                              std::string(token_full) + "&mode=full";
+            std::string url = "psgm:play?id=NPXS40036&dng_t=" +
+                              std::string(token_full) + "&dng_mode=full";
             actions.push_back({
                 {"actionName", "Watch stream"},
                 {"actionType", "DeepLink"},
@@ -57,8 +57,8 @@ extern "C" int stream_notify_build_json(const char *name, const char *stream_key
             });
         }
         if (token_pip && *token_pip) {
-            std::string url = "http://127.0.0.1:8099/api/notify/watch?t=" +
-                              std::string(token_pip) + "&mode=pip";
+            std::string url = "psgm:play?id=NPXS40036&dng_t=" +
+                              std::string(token_pip) + "&dng_mode=pip";
             actions.push_back({
                 {"actionName", "Watch in PiP"},
                 {"actionType", "DeepLink"},

@@ -7,6 +7,7 @@ extern "C" {
 #include "stream_log.h"
 #include "stream_native.h"
 #include "stream_notify.h"
+#include "pad_monitor.h"
 #include "stream_pip.h"
 #include "stream_rtp.h"
 #include "stream_sfx.h"
@@ -3047,6 +3048,7 @@ extern "C" void stream_gw_set_controller_focus(uint32_t app_id) {
     uint32_t prev = g_ctrl_app.exchange(app_id);
     if (prev != app_id) {
         g_ctrl_seq.fetch_add(1);
+        pad_monitor_menu_clear();
         slog("[gw] controller focus app=%#x (was %#x)\n", app_id, prev);
     }
 }
@@ -3427,6 +3429,26 @@ extern "C" int stream_gw_get_streams_json_alloc(char **out) {
     memcpy(buf, s.c_str(), s.size() + 1);
     *out = buf;
     return (int)s.size();
+}
+
+extern "C" int stream_gw_get_current_stream(char *key, size_t keycap,
+                                            char *name, size_t namecap) {
+    if (key && keycap) key[0] = '\0';
+    if (name && namecap) name[0] = '\0';
+    int found = 0;
+    pthread_mutex_lock(&g_mtx);
+    for (const auto &kv : g_streams) {
+        const watched_stream &s = kv.second;
+        if (!g_st.user_id[0] || s.user_id == g_st.user_id) continue;
+        if (!g_st.in_voice || s.channel_id != g_st.channel_id ||
+            s.guild_id != g_st.guild_id) continue;
+        if (key && keycap) snprintf(key, keycap, "%s", s.key.c_str());
+        if (name && namecap) snprintf(name, namecap, "%s", s.name.c_str());
+        found = 1;
+        break;
+    }
+    pthread_mutex_unlock(&g_mtx);
+    return found;
 }
 
 extern "C" int stream_gw_get_stream_name(const char *stream_key, char *out, size_t cap) {
