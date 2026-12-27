@@ -1304,6 +1304,43 @@ static void log_shellui_identify(pid_t shell_pid, uintptr_t sh_cave, uint32_t *l
     dlog("ShellUI Discord IDENTIFY #%u: %s\n", hdr[0], buf);
 }
 
+/* Log the state of ShellUI's own Discord gateway client when it changes. Joining
+ * voice and Game Base depend on this client, not on the payload's gateway.
+ * The MessagesAccessorImpl layout is the same on every supported firmware. */
+#define SH_CTX_LAST_ACCESSOR 0x40u
+struct shellui_gw_state {
+    uint32_t status, start_type, connect_res, identify_res, close_code, close_err;
+    uint32_t has_session, has_seq;
+};
+static void log_shellui_gateway(pid_t shell_pid, uintptr_t sh_cave, struct shellui_gw_state *last) {
+    static const char *const names[] = {
+        "none", "initializing", "initialize error", "connecting", "connect error",
+        "identifying", "resuming", "identified", "identify error", "ready",
+        "JSON parse error", "socket closed", "socket error"
+    };
+    uint64_t obj = 0, session = 0;
+    int64_t seq = 0;
+    uint32_t closes[2], st[4], session_len = 0;
+    if (remote_read(shell_pid, sh_cave + SH_CTX_LAST_ACCESSOR, &obj, sizeof(obj)) || !obj) return;
+    if (remote_read(shell_pid, obj + 0xa0, &session, sizeof(session)) ||
+        remote_read(shell_pid, obj + 0x188, &seq, sizeof(seq)) ||
+        remote_read(shell_pid, obj + 0x198, closes, sizeof(closes)) ||
+        remote_read(shell_pid, obj + 0x1d0, st, sizeof(st))) return;
+    if (st[1] >= sizeof(names) / sizeof(names[0])) return; /* not the accessor any more */
+    if (session && remote_read(shell_pid, session + 0x10, &session_len, sizeof(session_len))) return;
+
+    struct shellui_gw_state now = {
+        .status = st[1], .start_type = st[0], .connect_res = st[2], .identify_res = st[3],
+        .close_code = closes[0], .close_err = closes[1],
+        .has_session = session_len != 0, .has_seq = seq > 0,
+    };
+    if (memcmp(&now, last, sizeof(now)) == 0) return;
+    *last = now;
+    dlog("ShellUI Discord client: %s (status=%u start=%u session=%u seq=%lld connect=0x%x identify=0x%x close=%u/0x%x)\n",
+         names[now.status], now.status, now.start_type, now.has_session, (long long)seq,
+         now.connect_res, now.identify_res, now.close_code, now.close_err);
+}
+
 static void write_state_file(pid_t shell_pid, pid_t party_pid,
                              uintptr_t da_base, uintptr_t mono_base, uintptr_t sh_cave,
                              uintptr_t pd_base, uintptr_t pd_cave) {
@@ -1681,6 +1718,7 @@ int main(void) {
     int shell_restart_burst = 0;
     int shell_reinstall_disabled = 0;
     uint32_t last_ident_seq = 0;
+    struct shellui_gw_state last_shell_gw = {0};
     /* If Hermes UI was freshly hooked (not already in vslot), request a coalesced
      * SceShellUI restart via shellui_coord (3.5s sliding debounce / 10s max cap,
      * single 1s warning toast) so all autoloaded payloads share one reload. */
@@ -1873,7 +1911,10 @@ int main(void) {
             /* Mirror Sony's own party / Discord daemon logs (read-only diagnostics) */
             if (pd_base && fw->pd_log_ring)
                 syslog_pump_party(party_pid, pd_base + fw->pd_log_ring);
-            if (sh_cave) log_shellui_identify(shell_pid, sh_cave, &last_ident_seq);
+            if (sh_cave) {
+                log_shellui_identify(shell_pid, sh_cave, &last_ident_seq);
+                log_shellui_gateway(shell_pid, sh_cave, &last_shell_gw);
+            }
             if (last_ld_base && fw->ld_log_sink) {
                 pid_t ddp = find_pid("SceDiscordDaemon");
                 if (ddp > 0) syslog_pump_daemon(ddp, last_ld_base + fw->ld_log_sink);
