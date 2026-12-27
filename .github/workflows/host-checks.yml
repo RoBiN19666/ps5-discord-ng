@@ -66,6 +66,13 @@ jobs:
       - name: Build and run H.264 depacketizer ASan fuzz test
         run: bash probes/run_h264_rx_tests.sh
 
+  sfx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run SFX player host self-test
+        run: bash probes/run_sfx_tests.sh
+
   dave:
     runs-on: ubuntu-latest
     steps:

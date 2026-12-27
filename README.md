@@ -284,7 +284,7 @@ HBC_TOOLS_DIR=/path/to/hbc-tools HBC_DUMPS_DIR=/path/to/dumps node native_ui/bui
 
 `HBC_TOOLS_DIR` holds `hbc.js`, `hbc_rebuild.js` and `make_delta.js`. `HBC_DUMPS_DIR` has one folder per firmware (e.g. `13.20/rnps/NPXS40036.hbc`).
 
-Host-side checks used by CI include `node scripts/check_js.mjs`, `bash probes/run_mp4_tests.sh`, `bash probes/run_edge264_tests.sh`, `bash probes/run_h264_rx_tests.sh`, `bash probes/run_dave_host_tests.sh`, and the JSON/HTTP/RTP self-tests wired in `.github/workflows/host-checks.yml`.
+Host-side checks used by CI include `node scripts/check_js.mjs`, `bash probes/run_mp4_tests.sh`, `bash probes/run_edge264_tests.sh`, `bash probes/run_h264_rx_tests.sh`, `bash probes/run_dave_host_tests.sh`, `bash probes/run_sfx_tests.sh`, and the JSON/HTTP/RTP self-tests wired in `.github/workflows/host-checks.yml`.
 
 **Source layout:**
 
