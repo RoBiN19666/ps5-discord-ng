@@ -147,10 +147,10 @@ footer a:hover,.link:hover{color:var(--text)}
         <option value="1">720p · 60 fps · 8 Mbps</option>
         <option value="2">1080p · 30 fps · 8 Mbps</option>
         <option value="3">1080p · 60 fps · 10 Mbps</option>
-        <option value="7">1440p · 30 fps · 10 Mbps (high ban risk)</option>
-        <option value="5">1440p · 60 fps · 15 Mbps (high ban risk)</option>
-        <option value="8">4K · 30 fps · 15 Mbps (very high ban risk)</option>
-        <option value="6">4K · 60 fps · 20 Mbps (very high ban risk)</option>
+        <option value="5">1440p · 30 fps · 12 Mbps (high ban risk)</option>
+        <option value="6">1440p · 60 fps · 15 Mbps (high ban risk)</option>
+        <option value="7">4K · 30 fps · 15 Mbps (very high ban risk)</option>
+        <option value="8">4K · 60 fps · 20 Mbps (very high ban risk)</option>
       </select>
 <div class="hint hidden" id="hiResWarn" style="color:var(--warn)">Warning: 1440p streams have a <b>high</b> ban risk; 4K streams have a <b>very high</b> ban risk. Discord does not officially support these stream parameters, and use can result in an account ban. Both are incompatible with active Remote Play and may cause capture/encoder load spikes.</div>
     </div>
@@ -303,7 +303,7 @@ window.fetch = (input, init) => {
   return __dngFetch(input, opts);
 };
 const $ = id => document.getElementById(id);
-const PRESETS = [[1280,720,30,5000000],[1280,720,60,8000000],[1920,1080,30,8000000],[1920,1080,60,10000000],[1280,720,30,2500000],[2560,1440,60,15000000],[3840,2160,60,20000000],[2560,1440,30,10000000],[3840,2160,30,15000000]];
+const PRESETS = [[1280,720,30,5000000],[1280,720,60,8000000],[1920,1080,30,8000000],[1920,1080,60,10000000],[1280,720,30,2500000],[2560,1440,30,12000000],[2560,1440,60,15000000],[3840,2160,30,15000000],[3840,2160,60,20000000]];
 let guilds = [], dms = [], chLoaded = false, channelsBusy = false, vcReady = false, last = null, inited = false, ovPos = 'topRight';
 let lastStreamsSig = '';
 let pipPos = 'bottomRight';

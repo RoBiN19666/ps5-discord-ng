@@ -123,7 +123,7 @@ Stream your PS5 gameplay to any Discord voice channel **while staying in Game Ba
 </tr></table>
 </div>
 
-- **Hardware-encoded video & audio:** Captures H.264 video and 48 kHz stereo Opus audio directly on the PS5. Quality presets: **720p30**, **720p30 (2.5 Mbps)** for weak Wi-Fi, **720p60**, **1080p30**, **1080p60** (up to 10 Mbps), plus experimental **1440p30** (10 Mbps), **1440p60** (15 Mbps), **4K30** (15 Mbps) and **4K60** (20 Mbps). The selected quality is saved in `/data/discord-ng/quality.cfg` and survives reboots and payload restarts.
+- **Hardware-encoded video & audio:** Captures H.264 video and 48 kHz stereo Opus audio directly on the PS5. Quality presets: **720p30**, **720p30 (2.5 Mbps)** for weak Wi-Fi, **720p60**, **1080p30**, **1080p60** (up to 10 Mbps), plus experimental **1440p30** (12 Mbps), **1440p60** (15 Mbps), **4K30** (15 Mbps) and **4K60** (20 Mbps). The selected quality is saved in `/data/discord-ng/quality.cfg` and survives reboots and payload restarts.
 > **Warning:** **1440p** streaming has a **high** ban risk and **4K** streaming has a **very high** ban risk: Discord does not officially support these stream parameters and use can result in a **Discord account ban**. Use at your own risk. 1440p/4K capture also cannot run while Sony Remote Play is connected.
 - **DAVE E2EE:** Full end-to-end encryption for voice and Go Live streams.
 - **Auto-pause between games:** Pauses the stream when a game closes and resumes automatically when you launch another game.
@@ -260,7 +260,6 @@ You need Linux or WSL with `clang`, `ld.lld`, CMake, `git` and `python3`. See [D
    ```
 
    The libraries install to `~/dave-ps5-test/prefix`. Set `DAVE_PREFIX` when running `src/build_payload.sh` if you keep them elsewhere.
-
 3. Build the payload:
 
    ```bash

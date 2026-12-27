@@ -232,30 +232,50 @@ static const struct { uint32_t w, h, fps, bps; } G_PRESETS[] = {
     { 1920, 1080, 30,  8000000 },
     { 1920, 1080, 60, 10000000 },
     { 1280,  720, 30,  2500000 },
+    { 2560, 1440, 30, 12000000 },
     { 2560, 1440, 60, 15000000 },
-    { 3840, 2160, 60, 20000000 },
-    { 2560, 1440, 30, 10000000 },
     { 3840, 2160, 30, 15000000 },
+    { 3840, 2160, 60, 20000000 },
 };
 #define N_PRESETS ((int)(sizeof(G_PRESETS) / sizeof(G_PRESETS[0])))
 
 #define QUALITY_CFG "/data/discord-ng/quality.cfg"
 
+static void quality_save_cfg(void);
+
 static void quality_load_cfg(void) {
     FILE *fp = fopen(QUALITY_CFG, "r");
     if (!fp) return;
-    int p = 3;
-    if (fscanf(fp, "%d", &p) == 1 && p >= 0 && p < N_PRESETS) {
-        g_preset_idx = p;
-        slog("[http] stream quality preset loaded: %d\n", g_preset_idx);
+    char line[64];
+    int p = -1, ver = 1;
+    if (fgets(line, sizeof(line), fp)) {
+        if (line[0] == 'v' && sscanf(line + 1, "%d", &ver) == 1)
+            (void)fscanf(fp, "%d", &p);
+        else
+            (void)sscanf(line, "%d", &p);
     }
     fclose(fp);
+    if (p < 0 || p >= N_PRESETS) return;
+    if (ver < 2) {
+        /* Pre-merge preset order had 1440p60 at 5, 4K60 at 6, 1440p30 at 7
+         * and 4K30 at 8. Map that to the current order once, so existing
+         * consoles keep the same quality after the upstream update. */
+        static const int old_to_new[9] = {0, 1, 2, 3, 4, 6, 8, 5, 7};
+        if (p < (int)(sizeof(old_to_new) / sizeof(old_to_new[0])) && old_to_new[p] < N_PRESETS) {
+            int np = old_to_new[p];
+            if (np != p) slog("[http] migrated stream quality preset %d -> %d\n", p, np);
+            p = np;
+        }
+    }
+    g_preset_idx = p;
+    if (ver < 2) quality_save_cfg();
+    slog("[http] stream quality preset loaded: %d\n", g_preset_idx);
 }
 
 static void quality_save_cfg(void) {
     FILE *fp = fopen(QUALITY_CFG, "w");
     if (!fp) return;
-    fprintf(fp, "%d\n", g_preset_idx);
+    fprintf(fp, "v2\n%d\n", g_preset_idx);
     fclose(fp);
 }
 
