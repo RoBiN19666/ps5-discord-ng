@@ -1,10 +1,56 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
 Дата: 27.12.2026  
-База: `90978b2` + незакоммиченные изменения; версия `26.12.27n`.
+База: `90978b2` + незакоммиченные изменения; версия `26.12.27o`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 27o: поиск уже идущего стрима, выход из Full Screen, порядок кадров и 10 fps
+
+В логе `discord-ng (18).log` (26.12.27n) RTP-статистика показала:
+`vframes` выросло примерно с 7 до 224 за 30 секунд (~6.5 кадра/с), при
+`vgap=1`, `vreorder=3`, `vtsgap=1`, `vdave_fail=0` и без `queue overflow`.
+То есть локальный лимит 5 fps не был единственным ограничителем: сам поток/SFU
+отдавал в среднем около 6 кадров/с. В 27o лимит локального JPEG поднят с 180 до
+100 мс (10 fps), но реальная частота всё равно ограничена источником.
+
+Исправления 27o:
+
+- **Стрим уже идёт при запуске payload.** Первый READY обходит только
+  `guilds[].voice_states`, а состояние группового/личного звонка надо
+  запрашивать через Gateway OP 13 (`CALL_CONNECT`). Меню Go Live теперь
+  отправляет `/api/watch/sync?channel=<id>` при монтировании и открытии;
+  основной Gateway после READY шлёт OP 13, а `CALL_CREATE`/`CALL_UPDATE`
+  применяют `voice_states` и выставляют `g_st.in_voice`/channel для звонка.
+  `CALL_DELETE` очищает стримы и помечает watch завершённым. Не-private каналы
+  игнорируются.
+- **Выход из Full Screen.** При смене controller focus (открытие
+  Control Center/Game Base) оверлей получает `focus_seq`/`focus_app` через
+  `/api/overlay` и скрывает полноэкранную картинку. `zIndex` Full Screen снижен
+  с 1000 до 10, как у PiP. Теперь по PS можно открыть интерфейс, выбрать
+  Stream Window Size или Stop watching. В логе видны
+  `[gw] controller focus app=...`.
+- **Чёрные вспышки.** Активный кадр теперь рисуется **последним** (поверх
+  неактивного), а не через `opacity`. Неактивный слот грузится под активным;
+  после `onLoad` порядок меняется. Это должно убрать чёрный кадр, если мост
+  RNPS игнорировал opacity или рисовал загружающийся слот поверх.
+- **10 fps.** Лимит native JPEG — 100 мс (вместо 180 мс); опрос метаданных —
+  100 мс. Это не гарантирует 10 fps, если источник/SFU присылает ~6 fps.
+- версия — `26.12.27o`; сборка
+  `OK -> out/ps5-discord-ng.elf (7261344 bytes)`, `out/build-27o.log`;
+  `PRELUDE_AC`/`PRELUDE_OV` — 14614/14896 байт, `node --check` OK.
+
+Ожидаемые новые строки лога: `[gw] CALL_CONNECT requested channel=...`,
+`[gw] sending OP 13 CALL_CONNECT channel=...`,
+`[gw] CALL_CREATE channel=... voice_states=... self=...`,
+`[gw] controller focus app=...`.
+
+Проверка: запустить payload, находясь в уже идущем звонке, открыть Go Live
+меню и подождать 1–2 секунды; стрим должен появиться. В Full Screen нажать PS:
+картинка должна скрыться, интерфейс должен стать доступным (если нет — прислать
+строки controller focus). Для 10 fps проверить движущийся поток; если `vframes`
+в статистике всё равно ~6, это ограничение источника/SFU, а не локальный лимит.
 
 ## 27n: двойная буферизация PiP без высокого FPS
 
@@ -583,7 +629,7 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
 ## Что проверить на консоли
 
 1. **Полностью перезагрузить PS5** (не только «Reload PS5 UI»): cave имеет новый layout `DSCNGDD2`. Если в логе есть `previous payload layout — full reboot required`, значит старый cave ещё жив и нужна перезагрузка.
-2. Запустить именно новый ELF версии **26.12.27n**, дождаться `READY`/`Go Live gateway READY`, войти в голосовой канал Game Base.
+2. Запустить именно новый ELF версии **26.12.27o**, дождаться `READY`/`Go Live gateway READY`, войти в голосовой канал Game Base.
    На консоли с direct memory 0 в начале лога должны быть строки
    `[native] direct memory pool=0 KiB` и
    `[native] software H.264 decoder (edge264) selected; module207=...`.
@@ -595,24 +641,31 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
 3. Сначала проверить нативный путь: Game Base → Discord → **Go Live & Streams**
    → **Watch: Name**, подождать несколько секунд. Браузер для этого не нужен.
    Сессия не должна завершаться через доли секунды после
-   `SESSION_DESCRIPTION`: в 27l это был баг беззнаковой разности, в 27n его быть
+   `SESSION_DESCRIPTION`: в 27l это был баг беззнаковой разности, с 27m его быть
    не должно. В веб-плеере не должно появляться ложное
    `Video stream interrupted / The PS5 stopped serving the stream`.
-   При обновлении PiP не должно быть чёрной вспышки между кадрами: 27n держит
-   старый кадр, пока не загрузится новый. Если картинка застыла на первом
+   При обновлении PiP не должно быть чёрной вспышки между кадрами: 27o держит
+   старый кадр и рисует активный поверх загружающегося. Если картинка застыла на первом
    кадре — значит, RNPS `Image` не вызвал `onLoad`; это нужно зафиксировать.
    В **Voice Overlay → Stream Window Size** проверить **Full Screen** и затем
    **Large** (PiP); переключение должно менять размер картинки на PS5-экране.
    В том же меню Go Live при активном просмотре не должно быть пункта
    `Watch: <этот же стрим>`; должны остаться `Stop watching` и стримы других
    участников.
-   Для проверки стабильности 27n сначала оставить PiP, затем отдельно проверить
+   Для проверки стабильности 27o сначала оставить PiP, затем отдельно проверить
    **Full Screen**. Если консоль снова зависнет, записать, какой режим был
    включён, была ли открыта вкладка браузера, и последние 30 строк лога.
    Отдельно проверить завершение стрима: когда друг выключит Go Live, в течение
    ~5 секунд watch должен сам закрыться, PiP исчезнуть, а `Stop watching` —
    убраться. В логе при этом ожидается
    `[watch] session ended (error): Stream video stopped`.
+   Если payload запущен, когда стрим в DM/group-звонке уже идёт, открыть
+   **Go Live & Streams** и подождать 1–2 секунды: в логе должны появиться
+   `CALL_CONNECT requested`, `sending OP 13 CALL_CONNECT`, затем
+   `CALL_CREATE ... self=1`; после этого стрим должен появиться в меню.
+   В Full Screen нажать PS: оверлей должен скрыться по смене controller focus
+   (`[gw] controller focus app=...`), после чего доступны Game Base →
+   **Voice Overlay → Stream Window Size** и **Stop watching**.
    Если картинки нет, в логах искать строки `software H.264 decoder`,
    `[native] edge264 ...` и `[watch] video ...`; дополнительно можно открыть
    `http://<ps5-ip>:8099/` → **Watch streams** для полноэкранной диагностики.
@@ -625,9 +678,14 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
    - `[watch] SESSION_DESCRIPTION mode=... dave_v=...`
    - `[watch] DAVE group=...`
    - `[gw] STREAM_CREATE ...`
+   - `[gw] CALL_CONNECT requested channel=...`, `sending OP 13 CALL_CONNECT ...`,
+     `CALL_CREATE channel=... voice_states=... self=...` (поиск уже идущего
+     звонка)
+   - `[gw] controller focus app=...` (смена фокуса при открытии Game Base/PS;
+     по ней скрывается Full Screen)
    - `[watch] OP12 video_ssrc=...`
    - `[dave] ...`
-   - `[native] software H.264 decoder ready (edge264, 2 threads)` (27n на
+   - `[native] software H.264 decoder ready (edge264, 2 threads)` (27o на
      консоли с direct memory 0; на аппаратном пути — логи AGC/VideoDec2)
    - `[native] edge264 input WxH idr=...` (разрешение первого AU сессии)
    - `[native] PS5 decoder is feeding the PiP ...`
@@ -642,14 +700,14 @@ UDP/NAT/SFU или в том, что старый voice-сеанс не был �
      чёрный кадр; нормальное видео обычно заметно выше)
    - отсутствие/наличие `[native] H.264 queue overflow; waiting for keyframe`
    При ошибке — последнюю строку `[watch] ...` и `[gw] STREAM_DELETE ...` из лога.
-5. Если видео всё ещё «покадрово», в первую очередь смотреть `[watch] rtp stats ...` и `[native] queue overflow`. Для 27n это важнее `avg_fps`: если `vgap`/`vreorder` высокие, нужно чинить приём RTP (reorder/NACK/RTX), а если `vpkts` мало — источник/SFU не присылает кадры. Для 27j отдельно проверялись `[pip] serving first JPEG over HTTP`, `[pip] HTTP JPEG frames=... avg_fps=...`, `[native] edge264 frame ... yavg` и `[native] H.264 queue overflow`; теперь эта сборка откачена. Для 27n при завершении стрима проверить `[watch] session ended (error): Stream video stopped` и отсутствие зависшего `Stop watching`.
+5. Если видео всё ещё «покадрово», в первую очередь смотреть `[watch] rtp stats ...` и `[native] queue overflow`. Для 27o это важнее `avg_fps`: если `vgap`/`vreorder` высокие, нужно чинить приём RTP (reorder/NACK/RTX), а если `vpkts`/`vframes` растут медленно при почти нулевых gap/reorder — источник/SFU не присылает больше кадров. Для 27j отдельно проверялись `[pip] serving first JPEG over HTTP`, `[pip] HTTP JPEG frames=... avg_fps=...`, `[native] edge264 frame ... yavg` и `[native] H.264 queue overflow`; теперь эта сборка откачена. Для 27o при завершении стрима проверить `[watch] session ended (error): Stream video stopped` и отсутствие зависшего `Stop watching`.
 6. Если новый билд снова уронит панель, в конце лога искать `FATAL SIGNAL: SIGSEGV/SIGABRT/...`. Если такой строки нет, пришлите последние 30 строк лога и время, когда перестала отвечать панель.
 7. Если хочется гарантированно исключить нативный декодер: создать пустой файл
    `/data/discord-ng/disable_native_watch` и перезапустить payload. Тогда
    использоваться будет только браузерный просмотр (и JPEG-релей PiP), включая
    программный Edge264.
 8. Защита `native_watch.pending`/`disable_native_watch` относится к
-   аппаратному AGC/VideoDec2. На консоли с direct memory 0 в 27l этот путь
+   аппаратному AGC/VideoDec2. На консоли с direct memory 0 в 27o этот путь
    вообще не вызывается, поэтому программный декодер не должен блокироваться
    старым guard-файлом: stale `native_watch.pending` при выборе Edge264
    удаляется. Явный `disable_native_watch` по-прежнему отключает и софт, и

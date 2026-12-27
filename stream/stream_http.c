@@ -374,6 +374,13 @@ static void handle_client(int cfd) {
         if (slen >= 0 && sbuf) send_http(cfd, 200, "application/json", sbuf, (size_t)slen);
         else send_http(cfd, 500, "application/json", "{\"streams\":[]}", strlen("{\"streams\":[]}"));
         free(sbuf);
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/watch/sync", 15) == 0 &&
+               (path[15] == '\0' || path[15] == '?')) {
+        char chan[32] = {0};
+        parse_qstr(path, "channel", chan, sizeof(chan));
+        int rc = stream_gw_request_call_sync(chan);
+        const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
+        send_http(cfd, rc == 0 ? 200 : 400, "application/json", body, strlen(body));
     } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/watch/start", 16) == 0) {
         char key[192];
         parse_qstr(path, "key", key, sizeof(key));
@@ -647,7 +654,7 @@ static void handle_client(int cfd) {
             "\"stream_state\":\"%s\",\"stream_paused\":%s,\"viewer_count\":%u,\"messages\":%s,\"live\":%s,"
             "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\","
             "\"volume\":%d,\"muted\":%s,\"native_available\":%s,\"native_pip\":%s,"
-            "\"native_audio\":%s}",
+            "\"native_audio\":%s,\"focus_seq\":%u,\"focus_app\":%u,\"game_app\":%u}",
             ov_sup ? "true" : "false",
             g_ov_enabled ? "true" : "false", g_ov_pos,
             g_ov_show_self ? "true" : "false", g_ov_chat ? "true" : "false",
@@ -657,7 +664,9 @@ static void handle_client(int cfd) {
             g_pip_pos, g_pip_size, g_stream_volume, g_stream_muted ? "true" : "false",
             stream_native_available() ? "true" : "false",
             stream_pip_native_active() ? "true" : "false",
-            stream_native_audio_active() ? "true" : "false");
+            stream_native_audio_active() ? "true" : "false",
+            stream_gw_controller_focus_seq(), stream_gw_controller_focus_app(),
+            stream_gw_game_app_id());
         free(live);
         send_http(cfd, 200, "application/json", resp, (size_t)rlen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/reload_shellui") == 0) {

@@ -199,6 +199,8 @@ struct stream_watch_state {
 static std::map<std::string, watched_stream> g_streams;
 static std::map<std::string, user_info> g_user_names;
 static stream_watch_state g_watch;
+static std::string g_call_sync_channel;
+static int g_call_sync_pending = 0;
 
 static std::string jstr(const json &j, const char *k) {
     if (!j.is_object() || !j.contains(k)) return std::string();
@@ -641,6 +643,7 @@ static std::atomic<uint32_t> g_game_app{0};    /* app id of the running game, 0 
 static std::atomic<uint32_t> g_focused_app{0}; /* app id with focus, 0 = unknown */
 static std::atomic<int> g_user_away{0};       /* PS5 user logged out (rest mode) */
 static std::atomic<uint32_t> g_ctrl_app{0};    /* app id with controller focus, 0 = unknown */
+static std::atomic<uint32_t> g_ctrl_seq{0};    /* bumped whenever g_ctrl_app changes */
 
 /* Capture the whole screen only when the system UI is in front: on Home (no
  * game, or the game in the background) and while the Control Center has the
@@ -2028,6 +2031,28 @@ static void *main_gw_thread(void *arg) {
             }
             pthread_mutex_unlock(&g_mtx);
 
+            if (sent_identify && got_ready) {
+                std::string call_sync;
+                pthread_mutex_lock(&g_mtx);
+                if (g_call_sync_pending) {
+                    g_call_sync_pending = 0;
+                    std::string candidate = g_call_sync_channel;
+                    bool private_channel = false;
+                    for (const auto &dm : g_dms) {
+                        if (dm.id == candidate) { private_channel = true; break; }
+                    }
+                    if (private_channel) call_sync = candidate;
+                    else slog("[gw] CALL_CONNECT ignored non-private channel=%s\n",
+                              candidate.c_str());
+                }
+                pthread_mutex_unlock(&g_mtx);
+                if (!call_sync.empty()) {
+                    ws_send_json(ws, {{"op", 13}, {"d", {{"channel_id", call_sync}}}});
+                    slog("[gw] sending OP 13 CALL_CONNECT channel=%s\n",
+                         call_sync.c_str());
+                }
+            }
+
             if (do_delete) {
                 slog("[gw] sending OP 19 STREAM_DELETE (%s, bridge=%d)\n", skey.c_str(), use_bridge_now);
                 pthread_mutex_lock(&g_mtx);
@@ -2325,6 +2350,66 @@ static void *main_gw_thread(void *arg) {
                             }
                         } else if (evt == "MESSAGE_CREATE") {
                             push_chat_toast(d);
+                        } else if (evt == "CALL_CREATE" || evt == "CALL_UPDATE") {
+                            std::string cid_call = jstr(d, "channel_id");
+                            if (!cid_call.empty() && d.contains("voice_states") &&
+                                d["voice_states"].is_array()) {
+                                int nvs = 0, self_seen = 0;
+                                std::string self_vsid;
+                                pthread_mutex_lock(&g_mtx);
+                                /* CALL_CREATE/UPDATE carries the whole current
+                                 * call roster; rebuild this call's stream list. */
+                                for (auto it = g_streams.begin(); it != g_streams.end();) {
+                                    if (it->second.guild_id.empty() &&
+                                        it->second.channel_id == cid_call)
+                                        it = g_streams.erase(it);
+                                    else
+                                        ++it;
+                                }
+                                for (const auto &vs : d["voice_states"]) {
+                                    if (!vs.is_object()) continue;
+                                    std::string uid = jstr(vs, "user_id");
+                                    if (uid == std::string(g_st.user_id)) {
+                                        self_seen = 1;
+                                        self_vsid = jstr(vs, "session_id");
+                                    }
+                                    apply_voice_state_locked(vs, "");
+                                    nvs++;
+                                }
+                                if (self_seen) {
+                                    snprintf(g_st.channel_id, sizeof(g_st.channel_id),
+                                             "%s", cid_call.c_str());
+                                    g_st.guild_id[0] = '\0';
+                                    g_st.in_voice = 1;
+                                    g_voice_session_id = self_vsid;
+                                }
+                                pthread_mutex_unlock(&g_mtx);
+                                slog("[gw] %s channel=%s voice_states=%d self=%d\n",
+                                     evt.c_str(), cid_call.c_str(), nvs, self_seen);
+                            }
+                        } else if (evt == "CALL_DELETE") {
+                            std::string cid_call = jstr(d, "channel_id");
+                            pthread_mutex_lock(&g_mtx);
+                            for (auto it = g_streams.begin(); it != g_streams.end();) {
+                                if (it->second.guild_id.empty() &&
+                                    it->second.channel_id == cid_call)
+                                    it = g_streams.erase(it);
+                                else
+                                    ++it;
+                            }
+                            if (g_st.channel_id[0] && cid_call == g_st.channel_id &&
+                                g_st.guild_id[0] == '\0') {
+                                g_st.in_voice = 0;
+                                g_st.channel_id[0] = '\0';
+                                g_voice_session_id.clear();
+                            }
+                            if (g_watch.active && !cid_call.empty()) {
+                                std::string prefix = "call:" + cid_call + ":";
+                                if (g_watch.key.rfind(prefix, 0) == 0)
+                                    watch_mark_deleted_locked("Call ended");
+                            }
+                            pthread_mutex_unlock(&g_mtx);
+                            slog("[gw] CALL_DELETE channel=%s\n", cid_call.c_str());
                         } else if (evt == "VOICE_STATE_UPDATE") {
                             std::string uid = jstr(d, "user_id");
                             std::string vsid = jstr(d, "session_id");
@@ -2593,9 +2678,39 @@ extern "C" int stream_gw_request_start(uint32_t width, uint32_t height, uint32_t
 }
 
 extern "C" void stream_gw_set_controller_focus(uint32_t app_id) {
-    g_ctrl_app.store(app_id);
+    uint32_t prev = g_ctrl_app.exchange(app_id);
+    if (prev != app_id) {
+        g_ctrl_seq.fetch_add(1);
+        slog("[gw] controller focus app=%#x (was %#x)\n", app_id, prev);
+    }
 }
 
+extern "C" uint32_t stream_gw_controller_focus_seq(void) {
+    return g_ctrl_seq.load();
+}
+
+extern "C" uint32_t stream_gw_controller_focus_app(void) {
+    return g_ctrl_app.load();
+}
+
+extern "C" uint32_t stream_gw_game_app_id(void) {
+    return g_game_app.load();
+}
+
+extern "C" int stream_gw_request_call_sync(const char *channel_id) {
+    if (!channel_id || !channel_id[0]) return -1;
+    size_t n = strlen(channel_id);
+    if (n > 24) return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (channel_id[i] < '0' || channel_id[i] > '9') return -1;
+    }
+    pthread_mutex_lock(&g_mtx);
+    g_call_sync_channel = channel_id;
+    g_call_sync_pending = 1;
+    pthread_mutex_unlock(&g_mtx);
+    slog("[gw] CALL_CONNECT requested channel=%s\n", channel_id);
+    return 0;
+}
 extern "C" void stream_gw_set_user_logged_in(int logged_in) {
     if (g_user_away.exchange(logged_in ? 0 : 1) != (logged_in ? 0 : 1))
         slog("[presence] PS5 user logged %s\n", logged_in ? "in" : "out (rest mode?) -> no game shown");

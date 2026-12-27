@@ -122,6 +122,17 @@ void stream_gw_watch_cancel(void);
 /* Snapshot the current watch request. */
 int stream_gw_watch_get(stream_watch_creds_t *out);
 
+/* Ask the main Gateway for an existing private-call state (OP 13 Call
+ * Connect).  The reply (CALL_CREATE) populates the call's voice states and
+ * live streams. */
+int stream_gw_request_call_sync(const char *channel_id);
+
+/* Controller-focus snapshot used by the overlay to get out of full-screen
+ * mode when the system UI (Control Center/Game Base) takes focus. */
+uint32_t stream_gw_controller_focus_seq(void);
+uint32_t stream_gw_controller_focus_app(void);
+uint32_t stream_gw_game_app_id(void);
+
 /* Active streams discovered from voice-state self_stream flags (JSON object).
  * Allocates a NUL-terminated buffer into *out (caller frees with free()) and
  * returns its byte length, or -1 on error. */
