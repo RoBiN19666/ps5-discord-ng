@@ -9,11 +9,13 @@
 #include <deque>
 #include <mutex>
 #include <pthread.h>
+#include <unistd.h>
 
 extern "C" {
 int sceAudioOutInit(void);
 int sceAudioOutOpen(int32_t user, int32_t type, int32_t index, uint32_t len,
                     uint32_t freq, uint32_t param);
+int sceAudioOutSetVolume(int32_t handle, uint32_t flag, const int32_t *volumes);
 int sceAudioOutOutput(int32_t handle, const void *buffer);
 int sceAudioOutClose(int32_t handle);
 
@@ -107,11 +109,19 @@ void *sfx_thread(void *) {
                 }
                 continue;
             }
+            int32_t volumes[8] = {32768, 32768, 32768, 32768,
+                                  32768, 32768, 32768, 32768};
+            int vrc = sceAudioOutSetVolume(port, 0x3, volumes);
+            if (vrc < 0 && !open_logged)
+                slog("[sfx] interface volume set failed: %#x\n", vrc);
             if (!open_logged) slog("[sfx] interface audio port %d ready\n", port);
+            open_logged = true;
         }
 
-        int16_t block[512];
+        alignas(64) int16_t block[512];
         size_t off = 0;
+        uint64_t out_start = now_ms();
+        bool output_ok = true;
         while (off < total) {
             size_t take = total - off;
             if (take > 512) take = 512;
@@ -121,9 +131,19 @@ void *sfx_thread(void *) {
             int rc = sceAudioOutOutput(port, block);
             if (rc < 0) {
                 slog("[sfx] audio output %#x\n", rc);
+                output_ok = false;
                 break;
             }
             off += take;
+        }
+        if (output_ok) {
+            /* AudioOut can queue a few grains before it blocks.  Keep the port
+             * alive for the full cue even if the driver returned early, so the
+             * final queued blocks are not cut off by the close below. */
+            uint64_t expected_ms = (uint64_t)(total / 2) * 1000 / 48000;
+            uint64_t elapsed = now_ms() - out_start;
+            if (elapsed + 30 < expected_ms)
+                usleep((useconds_t)((expected_ms - elapsed) * 1000));
         }
 
         close_if_empty();

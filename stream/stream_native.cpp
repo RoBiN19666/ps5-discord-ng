@@ -27,6 +27,7 @@ int sceSysmoduleLoadModule(uint16_t id);
 int sceAudioOutInit(void);
 int sceAudioOutOpen(int32_t user, int32_t type, int32_t index, uint32_t len,
                     uint32_t freq, uint32_t param);
+int sceAudioOutSetVolume(int32_t handle, uint32_t flag, const int32_t *volumes);
 int sceAudioOutOutput(int32_t handle, const void *buffer);
 int sceAudioOutClose(int32_t handle);
 size_t sceKernelGetDirectMemorySize(void);
@@ -819,7 +820,7 @@ OpusDecoder *g_opus = nullptr;
 constexpr size_t kPcmCap = 24000; /* 250 ms of stereo 48 kHz S16 */
 
 void *audio_thread(void *) {
-    int16_t block[256 * 2];
+    alignas(64) int16_t block[256 * 2];
     pthread_mutex_lock(&g_audio_mtx);
     while (!g_audio_stop.load() && !g_audio_started) pthread_cond_wait(&g_audio_cv, &g_audio_mtx);
     bool started = g_audio_started;
@@ -893,6 +894,12 @@ void audio_open() {
         opus_decoder_destroy(g_opus);
         g_opus = nullptr;
         return;
+    }
+    {
+        int32_t volumes[8] = {32768, 32768, 32768, 32768,
+                              32768, 32768, 32768, 32768};
+        int vrc = sceAudioOutSetVolume(g_audio_port, 0x3, volumes);
+        if (vrc < 0) slog("[native] audio volume set failed: %#x\n", vrc);
     }
     if (pthread_create(&g_audio_thread, nullptr, audio_thread, nullptr) != 0) {
         slog("[native] audio thread failed\n");
