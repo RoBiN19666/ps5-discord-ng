@@ -1,10 +1,40 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
 Дата: 27.12.2026
-База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 27y; версия `26.12.27y`.
+База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 27z; версия `26.12.27z`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 27z: Go Live после перезапуска payload — удаление старого self-стрима
+
+После запуска 27y пользователь нажал Go Live. В логе:
+
+- `[http] POST /api/toggle -> start preset=0 rc=0 in_voice=1 gw=1`;
+- `[gw] sending OP 18 STREAM_CREATE (guild= chan=<id> bridge=1)`;
+- через 15 секунд — `[gw] connect timed out after 15s -> resetting to idle`;
+- диагностика bridge в этот момент показывала `sc=2 ssu=1` — в
+  SceDiscordDaemon оставался STREAM_CREATE/STREAM_SERVER_UPDATE от
+  предыдущего запуска payload. Discord не отвечает на новый STREAM_CREATE,
+  пока старый self-стрим не удалён, а новый процесс не знал его ключ.
+
+В 27z:
+
+- ключ self-стрима сохраняется в `/data/discord-ng/pending_stream.key` при
+  получении STREAM_CREATE (через gateway и через daemon bridge);
+- при STREAM_DELETE self он удаляется;
+- при следующем `stream_gw_request_start` ключ читается, и перед новым
+  STREAM_CREATE отправляется OP 19 STREAM_DELETE старого стрима (через
+  bridge, если bridge готов), затем после паузы — новый STREAM_CREATE.
+
+**Текущее состояние:** старый поток от прерванного 27y-запуска ещё не
+проверялся новой сборкой; ключ можно восстановить из текущего call как
+`call:<channel_id>:<user_id>`. Для проверки нужно загрузить 27z и нажать
+Go Live; в логе должны появиться `[gw] pending self stream key ... -> cleanup
+first`, затем OP 19 и повторный OP 18.
+
+- Сборка 27z: `OK -> out/ps5-discord-ng.elf (8399024 bytes)`, версия
+  `26.12.27z`.
 
 ## 27y: возврат нативного PiP и защита веб-просмотра от зависания
 

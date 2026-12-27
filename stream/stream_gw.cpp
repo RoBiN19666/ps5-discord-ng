@@ -277,6 +277,52 @@ static std::string make_stream_key(const std::string &gid, const std::string &ci
     return "guild:" + gid + ":" + cid + ":" + uid;
 }
 
+/* A payload restart while Go Live is active leaves Discord holding the
+ * previous stream.  The gateway only answers a new STREAM_CREATE after that
+ * stream is deleted, and the new process no longer knows its key.  Persist
+ * the self stream key across the restart so the next start can delete it. */
+static const char *kPendingSelfStreamKeyPath = "/data/discord-ng/pending_stream.key";
+
+static void persist_self_stream_key(const std::string &key) {
+    if (key.empty()) return;
+    int fd = open(kPendingSelfStreamKeyPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    const char *p = key.data();
+    size_t left = key.size();
+    while (left) {
+        ssize_t n = write(fd, p, left);
+        if (n <= 0) break;
+        p += n;
+        left -= (size_t)n;
+    }
+    fsync(fd);
+    close(fd);
+}
+
+static void clear_persisted_self_stream_key(void) {
+    unlink(kPendingSelfStreamKeyPath);
+}
+
+static std::string load_persisted_self_stream_key(void) {
+    int fd = open(kPendingSelfStreamKeyPath, O_RDONLY);
+    if (fd < 0) return std::string();
+    char buf[192];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return std::string();
+    buf[n] = '\0';
+    std::string key(buf);
+    while (!key.empty() &&
+           (key.back() == '\n' || key.back() == '\r' || key.back() == ' '))
+        key.pop_back();
+    if (key.size() >= 160 ||
+        (key.rfind("call:", 0) != 0 && key.rfind("guild:", 0) != 0)) {
+        clear_persisted_self_stream_key();
+        return std::string();
+    }
+    return key;
+}
+
 /* STREAM_DELETE for the watched key.  A delete before the stream ever became
  * usable is a rejection (stream_full, no permission, ...), not a normal end;
  * preserve the reason so the UI can show it. */
@@ -1975,6 +2021,8 @@ static void *main_gw_thread(void *arg) {
                  * answer a new STREAM_CREATE until that one is deleted. */
                 skey = g_stream_key;
                 g_stream_key.clear();
+                if (g_voice_session_id != g_session_id && bridge_is_ready())
+                    g_use_bridge = 1;
                 use_bridge_now = g_use_bridge;
                 do_delete = 1;
                 g_st.state = STREAM_STATE_CONNECTING;
@@ -2143,6 +2191,7 @@ static void *main_gw_thread(void *arg) {
                             }
                         } else {
                             g_stream_key     = bctx.sc_stream_key;
+                            persist_self_stream_key(g_stream_key);
                             g_rtc_server_id  = bctx.sc_rtc_server_id;
                             g_rtc_channel_id = bctx.sc_rtc_channel_id;
                             g_have_stream_create = 1;
@@ -2729,6 +2778,7 @@ static void *main_gw_thread(void *arg) {
                             bool self = key.empty() || stream_key_is_self(key, g_st.user_id);
                             if (self) {
                                 g_stream_key     = key;
+                                persist_self_stream_key(g_stream_key);
                                 g_rtc_server_id  = jstr(d, "rtc_server_id");
                                 g_rtc_channel_id = jstr(d, "rtc_channel_id");
                                 g_st.viewer_count = (d.contains("viewer_ids") && d["viewer_ids"].is_array())
@@ -2790,6 +2840,7 @@ static void *main_gw_thread(void *arg) {
                                 stream_ended = 1;
                                 g_stream_stop.store(1);
                                 g_stream_key.clear();
+                                clear_persisted_self_stream_key();
                                 g_st.viewer_count = 0;
                                 if (!g_stream_thr_running) {
                                     g_st.state = STREAM_STATE_ERROR;
@@ -2966,6 +3017,25 @@ extern "C" int stream_gw_request_start(uint32_t width, uint32_t height, uint32_t
     g_req_cfg.fps = fps ? fps : 30;
     g_req_cfg.bitrate = bitrate ? bitrate : 5000000;
     g_req_cfg.audio_bps = 128000;
+    if (g_stream_key.empty() && g_st.user_id[0]) {
+        if (bridge_is_ready()) {
+            dd_bridge_ctx bctx;
+            if (bridge_read(&bctx) == 0 && bctx.sc_stream_key[0] &&
+                stream_key_is_self(bctx.sc_stream_key, g_st.user_id)) {
+                g_stream_key = bctx.sc_stream_key;
+                slog("[gw] bridge has previous self stream -> cleanup first\n");
+            }
+        }
+        if (g_stream_key.empty()) {
+            std::string pending = load_persisted_self_stream_key();
+            if (!pending.empty() && stream_key_is_self(pending, g_st.user_id)) {
+                g_stream_key = pending;
+                slog("[gw] pending self stream key from previous run -> cleanup first\n");
+            } else if (!pending.empty()) {
+                clear_persisted_self_stream_key();
+            }
+        }
+    }
     g_want_stream = 1;
     g_want_stop = 0;
     g_stream_retry_cnt = 0;
