@@ -24,6 +24,7 @@ void stream_http_set_reload_ui_handler(stream_http_logout_fn fn);
 int stream_http_stream_volume(void);
 int stream_http_stream_muted(void);
 int stream_http_pip_enabled(void);
+int stream_http_pip_full(void);
 
 #ifdef __cplusplus
 }

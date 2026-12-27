@@ -531,12 +531,29 @@ void sw_drain_frames(void) {
         if (!fr.samples[0] || !fr.samples[1] || !fr.samples[2] ||
             fr.width_Y <= 0 || fr.height_Y <= 0 ||
             fr.stride_Y <= 0 || fr.stride_C <= 0) continue;
+        static int luma_debug;
+        if (luma_debug < 3) {
+            int sum = 0, count = 0;
+            for (int yy = 0; yy < fr.height_Y; yy += 16) {
+                const uint8_t *row = fr.samples[0] + (size_t)yy * (size_t)fr.stride_Y;
+                for (int xx = 0; xx < fr.width_Y; xx += 16) {
+                    sum += row[xx];
+                    count++;
+                }
+            }
+            slog("[native] edge264 frame %d: %dx%d yavg=%d\n", luma_debug + 1,
+                 fr.width_Y, fr.height_Y, count ? sum / count : 0);
+            luma_debug++;
+        }
+        int full_pip = stream_http_pip_full();
+        int dst_w = full_pip ? 1280 : 640;
+        int dst_h = full_pip ? 720 : 360;
         uint8_t *jpg = nullptr;
         size_t jpeg_len = 0;
         if (stream_yuv420_jpeg(fr.samples[0], fr.stride_Y,
                                fr.samples[1], fr.stride_C,
                                fr.samples[2], fr.stride_C,
-                               fr.width_Y, fr.height_Y, 640, 360, 60,
+                               fr.width_Y, fr.height_Y, dst_w, dst_h, 60,
                                &jpg, &jpeg_len) == 0) {
             last_jpeg = t;
             stream_pip_upload_native(jpg, jpeg_len);

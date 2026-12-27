@@ -229,25 +229,26 @@ footer a:hover,.link:hover{color:var(--text)}
         </div>
       </div>
       <label class="toggle">
-        <div><div class="t">Show stream PiP</div><div class="d">Show the picture sent from the viewer page in the corner below.</div></div>
+        <div><div class="t">Show stream window</div><div class="d">Show the picture from the viewer page in the selected PiP or full-screen mode.</div></div>
         <span class="switch"><input type="checkbox" id="ovPip"><i></i></span>
       </label>
       <div class="field" style="margin-top:14px">
-        <span class="lbl" style="display:block;font-size:13px;color:var(--muted);margin-bottom:6px">Stream PiP corner</span>
+          <span class="lbl" style="display:block;font-size:13px;color:var(--muted);margin-bottom:6px">Stream window corner<br><span style="font-weight:400;font-size:12px">Used for PiP sizes; ignored in Full Screen.</span></span>
         <div class="corners" id="pipCorners">
           <button class="corner" data-pos="topLeft" aria-pressed="false"><span>Top left</span></button>
           <button class="corner" data-pos="topRight" aria-pressed="false"><span>Top right</span></button>
           <button class="corner" data-pos="bottomLeft" aria-pressed="false"><span>Bottom left</span></button>
           <button class="corner" data-pos="bottomRight" aria-pressed="true"><span>Bottom right</span></button>
         </div>
-        <div class="muted" style="font-size:12px;margin-top:6px">The picture sent from the viewer page appears in this corner on the PS5 screen.</div>
+        <div class="muted" style="font-size:12px;margin-top:6px">The stream window on the PS5 screen. Choose Full screen to cover the game; PiP modes keep it in this corner.</div>
       </div>
       <div class="field">
-        <label class="lbl" for="pipSize">Stream PiP size</label>
+        <label class="lbl" for="pipSize">Stream window size</label>
         <select id="pipSize">
           <option value="small">Small · 320×180</option>
           <option value="medium" selected>Medium · 480×270</option>
           <option value="large">Large · 640×360</option>
+          <option value="full">Full screen · 1280×720 source</option>
         </select>
       </div>
       <div class="field">

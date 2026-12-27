@@ -42,6 +42,7 @@ static int g_ov_chat = 1;
 static char g_ov_pos[16] = "topRight";
 static char g_pip_pos[16] = "bottomRight";
 static char g_pip_size[16] = "medium";
+static volatile int g_pip_full = 0;
 static int g_pip_enabled = 1;
 static int g_stream_volume = 80;
 static int g_stream_muted = 0;
@@ -72,8 +73,9 @@ static void ov_load_cfg(void) {
             snprintf(g_pip_pos, sizeof(g_pip_pos), "%s", ppos);
         }
         if (n >= 6 && (strcmp(psize, "small") == 0 || strcmp(psize, "medium") == 0 ||
-                       strcmp(psize, "large") == 0)) {
+                       strcmp(psize, "large") == 0 || strcmp(psize, "full") == 0)) {
             snprintf(g_pip_size, sizeof(g_pip_size), "%s", psize);
+            g_pip_full = strcmp(psize, "full") == 0;
         }
         if (n >= 7) g_pip_enabled = pipEn ? 1 : 0;
         if (n >= 8) g_stream_volume = vol < 0 ? 0 : (vol > 100 ? 100 : vol);
@@ -98,6 +100,11 @@ int stream_http_stream_volume(void) {
 int stream_http_stream_muted(void) {
     ov_load_cfg();
     return g_stream_muted;
+}
+
+int stream_http_pip_full(void) {
+    ov_load_cfg();
+    return g_pip_full;
 }
 
 int stream_http_pip_enabled(void) {
@@ -164,6 +171,7 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
+        "Cache-Control: no-store\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Connection: close\r\n\r\n",
@@ -415,10 +423,15 @@ static void handle_client(int cfd) {
         if (plen >= 0 && pbuf) send_http(cfd, 200, "application/json", pbuf, (size_t)plen);
         else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
         free(pbuf);
-    } else if (strcmp(path, "/api/pip.jpg") == 0) {
+    } else if (strncmp(path, "/api/pip.jpg", 12) == 0 &&
+               (path[12] == '\0' || path[12] == '?')) {
         uint8_t *jpg = NULL;
         size_t jlen = 0;
         if (stream_pip_copy_jpeg(&jpg, &jlen) == 0 && jpg && jlen) {
+            static int first_logged;
+            if (!first_logged++) {
+                slog("[pip] serving first JPEG over HTTP (%zu bytes)\n", jlen);
+            }
             send_http(cfd, 200, "image/jpeg", (const char *)jpg, jlen);
             free(jpg);
         } else {
@@ -582,8 +595,9 @@ static void handle_client(int cfd) {
             char psbuf[24] = {0};
             parse_qstr(path, "pip_size", psbuf, sizeof(psbuf));
             if (strcmp(psbuf, "small") == 0 || strcmp(psbuf, "medium") == 0 ||
-                strcmp(psbuf, "large") == 0) {
+                strcmp(psbuf, "large") == 0 || strcmp(psbuf, "full") == 0) {
                 snprintf(g_pip_size, sizeof(g_pip_size), "%s", psbuf);
+                g_pip_full = strcmp(psbuf, "full") == 0;
             }
             if (qparam_value(path, "pip_enabled")) {
                 g_pip_enabled = parse_qparam(path, "pip_enabled", 1) ? 1 : 0;

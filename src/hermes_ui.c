@@ -34,7 +34,7 @@
 #define OV_PATCH_VER    2u       /* bump whenever hbc_patch_overlay() output changes */
 #define PRE_AC_OFF      0x1000u
 #define PRE_OV_OFF      0x5000u
-#define CAVE_SZ         0x8000u
+#define CAVE_SZ         0xC000u
 
 static uintptr_t g_cave_addr = 0;
 static uintptr_t g_ac_dst    = 0;
@@ -120,7 +120,7 @@ static const char PRELUDE_AC[] =
 "    var MLI=RN.MenuListItemPS,Picker=RN.Picker,PopupCTA=UI.PopupCTA;"
     "    var Q=['720p30','720p60','1080p30','1080p60','720p30 (2.5M)','1440p60 (high ban risk)','4K60 (very high ban risk)','1440p30 (high ban risk)','4K30 (very high ban risk)'],QO=[4,0,1,2,3,7,5,8,6],API='http://127.0.0.1:8099/api/';"
 "    var PK=['topRight','topLeft','bottomRight','bottomLeft'],PL=['Top Right','Top Left','Bottom Right','Bottom Left'];"
-"    var PZ=['small','medium','large'],PZL=['Small','Medium','Large'];"
+"    var PZ=['small','medium','large','full'],PZL=['Small','Medium','Large','Full Screen'];"
 "    var PV=[0,10,20,30,40,50,60,70,80,90,100];"
 "    var defOv={supported:true,enabled:true,pos:'topRight',show_self:true,chat_toasts:true};"
 "    function useStatus(){"
@@ -211,12 +211,12 @@ static const char PRELUDE_AC[] =
 "          onPress:function(){setOvField('show_self='+(ov.show_self?0:1),{show_self:!ov.show_self});}},'ov-self'),"
 "        J.jsx(MLI.Button,{label:'Chat Popups: '+(ov.chat_toasts!==false?'On':'Off'),icon:'messages',disabled:!ov.enabled,testID:'dng-ov-chat',allowFontScaling:fs,"
 "          onPress:function(){var nx=(ov.chat_toasts===false);setOvField('chat='+(nx?1:0),{chat_toasts:nx});}},'ov-chat'),"
-"        J.jsx(MLI.Button,{label:'Stream PiP: '+(ov.pip_enabled!==false?'On':'Off'),icon:'share_screen',testID:'dng-pip-toggle',allowFontScaling:fs,"
+"        J.jsx(MLI.Button,{label:'Stream Window: '+(ov.pip_enabled!==false?'On':'Off'),icon:'share_screen',testID:'dng-pip-toggle',allowFontScaling:fs,"
 "          onPress:function(){var nx=(ov.pip_enabled===false);setOvField('pip_enabled='+(nx?1:0),{pip_enabled:nx});}},'pip-toggle'),"
-"        J.jsx(MLI.Dropdown,{label:'Stream PiP Corner',value:Math.max(0,PK.indexOf(ov.pip_pos||'bottomRight')),disabled:ov.pip_enabled===false,testID:'dng-pip-pos',allowFontScaling:fs,"
+"        J.jsx(MLI.Dropdown,{label:'Stream PiP Corner',value:Math.max(0,PK.indexOf(ov.pip_pos||'bottomRight')),disabled:ov.pip_enabled===false||ov.pip_size==='full',testID:'dng-pip-pos',allowFontScaling:fs,"
 "          onValueChange:function(v){var k=PK[v]||PK[2];setOvField('pip_pos='+k,{pip_pos:k});},"
 "          children:PL.map(function(t,i){return J.jsx(Picker.Item,{label:t,value:i,testID:'dng-pip-pos-'+i},t);})},'pip-pos'),"
-"        J.jsx(MLI.Dropdown,{label:'Stream PiP Size',value:Math.max(0,PZ.indexOf(ov.pip_size||'medium')),disabled:ov.pip_enabled===false,testID:'dng-pip-size',allowFontScaling:fs,"
+"        J.jsx(MLI.Dropdown,{label:'Stream Window Size',value:Math.max(0,PZ.indexOf(ov.pip_size||'medium')),disabled:ov.pip_enabled===false,testID:'dng-pip-size',allowFontScaling:fs,"
 "          onValueChange:function(v){var k=PZ[v]||PZ[1];setOvField('pip_size='+k,{pip_size:k});},"
 "          children:PZL.map(function(t,i){return J.jsx(Picker.Item,{label:t,value:i,testID:'dng-pip-size-'+i},t);})},'pip-size'),"
 "        J.jsx(MLI.Dropdown,{label:'Stream Volume',value:Math.max(0,Math.min(10,Math.round(((typeof ov.volume==='number')?ov.volume:80)/10))),testID:'dng-volume',allowFontScaling:fs,"
@@ -372,15 +372,16 @@ static const char PRELUDE_OV[] =
 "        return function(){alive=false;clearInterval(t);};"
 "      },[]);"
 "      var pipSt=R.useState(null),pipFrame=pipSt[0],setPipFrame=pipSt[1];"
+"      var pipErrSt=R.useState(false),pipErr=pipErrSt[0],setPipErr=pipErrSt[1];"
 "      R.useEffect(function(){"
-"        if(!cfg.pip_enabled||!cfg.pip_active){setPipFrame(null);return;}"
+"        if(!cfg.pip_enabled||!cfg.pip_active){setPipFrame(null);setPipErr(false);return;}"
 "        var alive=true,lastSeq=-1;"
 "        function pollPip(){"
 "          fetch(PIP_API).then(function(r){return r.json();}).then(function(j){"
 "            if(!alive||!j||!j.jpeg)return;"
 "            if(j.seq===lastSeq)return;"
 "            lastSeq=j.seq;"
-"            setPipFrame({seq:j.seq,uri:PIP_API+'.jpg?seq='+j.seq});"
+"            setPipFrame({seq:j.seq,uri:PIP_API+'.jpg?seq='+j.seq,data:'data:image/jpeg;base64,'+j.jpeg});"
 "          }).catch(function(){});"
 "        }"
 "        pollPip();var pt=setInterval(pollPip,200);"
@@ -389,15 +390,22 @@ static const char PRELUDE_OV[] =
 "      var pipView=null;"
 "      if(pipFrame&&cfg.pip_enabled!==false){"
 "        var psz={small:[320,180],medium:[480,270],large:[640,360]};"
+"        var pfull=(cfg.pip_size==='full');"
 "        var pd=psz[cfg.pip_size]||psz.medium;"
-"        var pst={position:'absolute',width:pd[0],height:pd[1],borderRadius:12,overflow:'hidden',"
-"          backgroundColor:'#000',borderWidth:2,borderColor:'rgba(255,255,255,0.22)'};"
-"        if(cfg.pip_pos==='topLeft'){pst.top=24;pst.left=24;}"
-"        else if(cfg.pip_pos==='bottomLeft'){pst.bottom=24;pst.left=24;}"
-"        else if(cfg.pip_pos==='bottomRight'){pst.bottom=24;pst.right=24;}"
-"        else{pst.top=24;pst.right=24;}"
+"        var pst=pfull"
+"          ?{position:'absolute',top:0,left:0,right:0,bottom:0,width:'100%',height:'100%',"
+"            borderRadius:0,overflow:'hidden',backgroundColor:'#000',borderWidth:0,zIndex:1000}"
+"          :{position:'absolute',width:pd[0],height:pd[1],borderRadius:12,overflow:'hidden',"
+"            backgroundColor:'#000',borderWidth:2,borderColor:'rgba(255,255,255,0.22)',zIndex:10};"
+"        if(!pfull){"
+"          if(cfg.pip_pos==='topLeft'){pst.top=24;pst.left=24;}"
+"          else if(cfg.pip_pos==='bottomLeft'){pst.bottom=24;pst.left=24;}"
+"          else if(cfg.pip_pos==='bottomRight'){pst.bottom=24;pst.right=24;}"
+"          else{pst.top=24;pst.right=24;}"
+"        }"
 "        pipView=J.jsx(View,{pointerEvents:'none',style:pst,"
-"          children:J.jsx(Image,{source:{uri:pipFrame.uri},resizeMode:'contain',"
+"          children:J.jsx(Image,{source:{uri:(pipErr?pipFrame.data:pipFrame.uri)},resizeMode:'contain',"
+"            onError:function(){if(!pipErr)setPipErr(true);},"
 "            style:{width:'100%',height:'100%'}},'img')},'pip');"
 "      }"
 "      if(!cfg.enabled||!cm){"
@@ -862,10 +870,10 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
         }
     }
 
-    /* Pack cave + JS preludes into one RWX cave (0x8000 bytes = 2 PS5 pages) */
+    /* Pack cave + JS preludes into one RWX cave (0xC000 bytes = 3 PS5 pages) */
     const size_t cave_sz = CAVE_SZ;
     _Static_assert(PRE_AC_OFF + sizeof(PRELUDE_AC) <= PRE_OV_OFF, "PRELUDE_AC overlaps PRELUDE_OV");
-    _Static_assert(PRE_OV_OFF + sizeof(PRELUDE_OV) <= CAVE_SZ, "PRELUDE_OV exceeds 32KB hermes cave");
+    _Static_assert(PRE_OV_OFF + sizeof(PRELUDE_OV) <= CAVE_SZ, "PRELUDE_OV exceeds hermes cave");
     uintptr_t cave = r_mmap(shell_pid, gadget, cave_sz);
     if (!cave) return -1;
 
@@ -873,7 +881,7 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
     if (!img) return -1;
     memcpy(img, hermes_cave_bin, sizeof(hermes_cave_bin));
 
-    /* JS preludes at 0x1000 (AC, up to 16 KB) and 0x5000 (OV, up to 12 KB) */
+    /* JS preludes at 0x1000 (AC, up to 16 KB) and 0x5000 (OV, up to 28 KB) */
     size_t pre_ac_len = sizeof(PRELUDE_AC) - 1;
     size_t pre_ov_len = sizeof(PRELUDE_OV) - 1;
     memcpy(img + PRE_AC_OFF, PRELUDE_AC, pre_ac_len + 1);

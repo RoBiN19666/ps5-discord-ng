@@ -17,7 +17,8 @@ header a.back:hover{color:var(--text)}
 .who b{display:block;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .who small{color:var(--muted);font-size:12px}
 .stage{position:relative;background:#000;border:1px solid var(--line);border-radius:14px;overflow:hidden;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center}
-video{width:100%;height:100%;background:#000;display:block}
+video{width:100%;height:100%;background:#000;display:block;pointer-events:none}
+video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-webkit-media-controls-panel{display:none!important}
 .overlay{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:rgba(4,6,9,.72);padding:20px;text-align:center}
 .overlay.show{display:flex}
 .overlay h2{margin:0;font-size:19px}
@@ -48,7 +49,7 @@ video{width:100%;height:100%;background:#000;display:block}
     <div class="who"><b id="title">Connecting…</b><small id="sub">Starting the stream on your PS5</small></div>
   </header>
   <div class="stage" id="stage">
-    <video id="video" controls playsinline autoplay></video>
+    <video id="video" playsinline autoplay></video>
     <div class="overlay" id="overlay">
       <div class="spinner" id="spin"></div>
       <h2 id="ovTitle">Connecting…</h2>
@@ -417,6 +418,44 @@ video{width:100%;height:100%;background:#000;display:block}
       $('noAudio').classList.add('show');
     };
 
+    /* Live streams can leave holes in the MSE timeline when a video packet is
+     * lost and the server waits for the next keyframe.  Chromium then waits at
+     * the hole forever.  Never seek on every updateend (that made playback
+     * unstable); only skip forward to the newest buffered edge once playback
+     * has actually stalled. */
+    const audioCovers = t => {
+      if (!aq || !asb) return true;
+      try {
+        const b = asb.buffered;
+        for (let i = 0; i < b.length; i++) {
+          if (t >= b.start(i) - 0.2 && t < b.end(i) - 0.05) return true;
+        }
+      } catch (e) {}
+      return false;
+    };
+    const skipToLive = (why) => {
+      try {
+        const b = video.buffered;
+        if (!b.length) return false;
+        const ri = b.length - 1;
+        const rs = b.start(ri), re = b.end(ri);
+        let target = re - 0.25;
+        if (target < rs + 0.05) target = rs + 0.05;
+        if (target >= re) target = rs;
+        if (!(target > video.currentTime + 0.25)) return false;
+        if (aq && !audioCovers(target)) {
+          dropAudio();
+          setStatus('Audio lost - playing video only', 'warn');
+        }
+        video.currentTime = target;
+        video.play().catch(() => {});
+        if (why) setStatus(why, '');
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+
     setStatus('Live', 'live');
     showOverlay('Tap to play', 'Playback is ready.',
                 {spin:false, play:true, mute: wantAudio});
@@ -445,12 +484,21 @@ video{width:100%;height:100%;background:#000;display:block}
       });
     }
 
-    try { await video.play(); hideOverlay(); }
-    catch (e) { /* overlay already says Tap to play */ }
-
-    video.addEventListener('playing', () => { hideOverlay(); setStatus('Live', 'live'); });
+    let lastAdvance = performance.now(), lastCt = -1, lastSkipAt = 0, jumped = false;
+    video.addEventListener('playing', () => {
+      hideOverlay();
+      setStatus('Live', 'live');
+      if (!jumped) {
+        jumped = true;
+        try {
+          const b = video.buffered;
+          if (b.length && b.end(b.length - 1) - video.currentTime > 5) {
+            skipToLive('Live');
+          }
+        } catch (e) {}
+      }
+    });
     video.addEventListener('waiting', () => { if (!stopped) setStatus('Buffering…', ''); });
-    let lastAdvance = performance.now(), lastCt = -1;
     video.addEventListener('timeupdate', () => {
       video.dataset.time = video.currentTime.toFixed(2);
       if (Math.abs(video.currentTime - lastCt) > 0.2) {
@@ -458,32 +506,39 @@ video{width:100%;height:100%;background:#000;display:block}
         lastAdvance = performance.now();
       }
     });
-    /* A lost Opus packet leaves a hole in the audio SourceBuffer.  MSE then
-     * waits at that hole forever, which looks like an infinite buffering
-     * spinner.  If the element has not advanced for 4 s and audio is not
-     * buffered at the current position, drop the audio track and keep the
-     * video playing. */
-    setInterval(() => {
-      if (stopped || !aq || video.paused) return;
-      if (performance.now() - lastAdvance < 4000) return;
-      let covered = false;
+    setTimeout(() => {
+      if (stopped || video.paused || jumped) return;
+      jumped = true;
       try {
-        if (asb && asb.buffered.length) {
-          const ct = video.currentTime;
-          for (let i = 0; i < asb.buffered.length; i++) {
-            if (ct >= asb.buffered.start(i) - 0.2 && ct < asb.buffered.end(i) - 0.05) {
-              covered = true;
-              break;
-            }
-          }
-        }
+        const b = video.buffered;
+        if (b.length && b.end(b.length - 1) - video.currentTime > 5) skipToLive('Live');
       } catch (e) {}
-      if (!covered) {
+    }, 500);
+    /* If the stream has not advanced, skip over any hole in the video or
+     * audio timeline to the newest buffered edge.  This keeps the live
+     * picture moving instead of waiting for an old gap to fill. */
+    setInterval(() => {
+      if (stopped || video.paused) return;
+      if (performance.now() - lastAdvance < 3000) return;
+      const ct = video.currentTime;
+      if (aq && !audioCovers(ct)) {
         dropAudio();
         setStatus('Audio lost - playing video only', 'warn');
       }
-      lastAdvance = performance.now();
+      let end = -1;
+      try {
+        const b = video.buffered;
+        if (b.length) end = b.end(b.length - 1);
+      } catch (e) {}
+      if (end > ct + 0.35 && performance.now() - lastSkipAt > 2000) {
+        if (skipToLive('Live')) {
+          lastSkipAt = performance.now();
+          lastAdvance = performance.now();
+        }
+      }
     }, 1000);
+
+    video.play().then(hideOverlay).catch(() => {});
   }
 
   $('playBtn').onclick = async () => {
