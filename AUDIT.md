@@ -46,6 +46,11 @@
 
 - Сборка 27y: `OK -> out/ps5-discord-ng.elf (8398864 bytes)`, версия
   `26.12.27y`.
+- На момент публикации 27y консоль снова работала на `27t` и вела активный
+  Go Live, поэтому payload не перезапускался. Файл
+  `/data/discord-ng/ps5-discord-ng-27y.elf` загружен; `native_watch.pending`
+  ещё лежит в `/data/discord-ng` и будет удалён при первом же запуске 27y.
+  Нужна live-проверка PiP и веб-просмотра на 27y.
 
 ## 27x: диагностика AudioOut route/volume
 
