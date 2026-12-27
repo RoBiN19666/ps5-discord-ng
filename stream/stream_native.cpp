@@ -493,13 +493,30 @@ uint64_t now_ms() {
  * retaining a much larger bitmap for every frame. */
 static constexpr uint64_t kPipFrameIntervalMs = 200;
 
-static void pip_jpeg_dimensions(int *w, int *h) {
+static void pip_jpeg_dimensions(int src_w, int src_h, int *w, int *h) {
+    int max_w, max_h;
     switch (stream_http_pip_size()) {
-    case 0: *w = 320; *h = 180; break;
-    case 2: *w = 640; *h = 360; break;
-    case 3: *w = 1280; *h = 720; break;
-    default: *w = 480; *h = 270; break;
+    case 0: max_w = 320; max_h = 180; break;
+    case 2: max_w = 640; max_h = 360; break;
+    case 3: max_w = 1280; max_h = 720; break;
+    default: max_w = 480; max_h = 270; break;
     }
+    if (src_w <= 0 || src_h <= 0) {
+        *w = max_w;
+        *h = max_h;
+        return;
+    }
+    /* Fit into the preset box without letterboxing: the JPEG itself must have
+     * the stream's aspect ratio, otherwise the bars are baked into the image. */
+    if ((long long)max_w * src_h <= (long long)max_h * src_w) {
+        *w = max_w;
+        *h = (int)(((long long)max_w * src_h + src_w / 2) / src_w);
+    } else {
+        *h = max_h;
+        *w = (int)(((long long)max_h * src_w + src_h / 2) / src_h);
+    }
+    if (*w < 1) *w = 1;
+    if (*h < 1) *h = 1;
 }
 
 void need_keyframe() {
@@ -526,7 +543,7 @@ void present_picture(const VdecOutput &out, int disp_w, int disp_h) {
     uint8_t *jpg = nullptr;
     size_t jpeg_len = 0;
     int dst_w = 480, dst_h = 270;
-    pip_jpeg_dimensions(&dst_w, &dst_h);
+    pip_jpeg_dimensions(sw, sh, &dst_w, &dst_h);
     if (stream_nv12_jpeg((const uint8_t *)out.frame_buffer, out.frame_pitch_in_bytes,
                          (int)out.frame_height, sw, sh, dst_w, dst_h, 60, &jpg, &jpeg_len) == 0) {
         stream_pip_upload_native(jpg, jpeg_len);
@@ -578,7 +595,7 @@ void sw_drain_frames(void) {
             g_sw_luma_debug++;
         }
         int dst_w = 480, dst_h = 270;
-        pip_jpeg_dimensions(&dst_w, &dst_h);
+        pip_jpeg_dimensions(fr.width_Y, fr.height_Y, &dst_w, &dst_h);
         uint8_t *jpg = nullptr;
         size_t jpeg_len = 0;
         if (stream_yuv420_jpeg(fr.samples[0], fr.stride_Y,

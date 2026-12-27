@@ -1866,8 +1866,10 @@ int shell_crash_safe_mode = 0;
     /* If Hermes UI was freshly hooked (not already in vslot), request a coalesced
      * SceShellUI restart via shellui_coord (3.5s sliding debounce / 10s max cap,
      * single 1s warning toast) so all autoloaded payloads share one reload. */
-    if (hermes_ui_was_fresh() && shell_pid > 0) {
-        dlog("Fresh Hermes UI install — queued coalesced SceShellUI restart (pid=%d)\n", (int)shell_pid);
+    if ((hermes_ui_was_fresh() || hermes_ui_was_updated()) && shell_pid > 0) {
+        dlog("%s — queued coalesced SceShellUI restart (pid=%d)\n",
+             hermes_ui_was_fresh() ? "Fresh Hermes UI install" : "Updated Hermes UI prelude",
+             (int)shell_pid);
         shellui_coord_request("ps5-discord-ng", shell_pid, 0, 0);
     }
 

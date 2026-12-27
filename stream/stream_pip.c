@@ -14,6 +14,7 @@
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *g_jpeg;
 static size_t g_len;
+static int g_width, g_height;
 static uint32_t g_seq;
 static uint64_t g_ts;
 static int g_native;
@@ -26,7 +27,7 @@ static uint64_t now_ms(void) {
 
 /* The PiP producer is an Image decoder in ShellUI. Do not hand it an
  * arbitrarily huge JPEG just because it is under the byte limit. */
-static int jpeg_dimensions_ok(const uint8_t *p, size_t len) {
+static int jpeg_dimensions_ok(const uint8_t *p, size_t len, int *out_w, int *out_h) {
     size_t i = 2;
     while (i + 4 <= len) {
         if (p[i] != 0xff) { i++; continue; }
@@ -46,8 +47,12 @@ static int jpeg_dimensions_ok(const uint8_t *p, size_t len) {
             if (seg < 7) return 0;
             unsigned h = ((unsigned)p[i + 3] << 8) | p[i + 4];
             unsigned w = ((unsigned)p[i + 5] << 8) | p[i + 6];
-            return w > 0 && h > 0 && w <= 4096 && h <= 4096 &&
-                   (uint64_t)w * h <= 16u * 1024u * 1024u;
+            if (w == 0 || h == 0 || w > 4096 || h > 4096 ||
+                (uint64_t)w * h > 16u * 1024u * 1024u)
+                return 0;
+            if (out_w) *out_w = (int)w;
+            if (out_h) *out_h = (int)h;
+            return 1;
         }
         i += seg;
     }
@@ -58,7 +63,8 @@ int stream_pip_upload(const uint8_t *jpeg, size_t len) {
     if (!jpeg || len < 4 || len > PIP_MAX_BYTES) return -1;
     if (jpeg[0] != 0xff || jpeg[1] != 0xd8) return -1;
     if (jpeg[len - 2] != 0xff || jpeg[len - 1] != 0xd9) return -1;
-    if (!jpeg_dimensions_ok(jpeg, len)) return -1;
+    int jw = 0, jh = 0;
+    if (!jpeg_dimensions_ok(jpeg, len, &jw, &jh)) return -1;
     uint8_t *copy = (uint8_t *)malloc(len);
     if (!copy) return -1;
     memcpy(copy, jpeg, len);
@@ -74,6 +80,8 @@ int stream_pip_upload(const uint8_t *jpeg, size_t len) {
     free(g_jpeg);
     g_jpeg = copy;
     g_len = len;
+    g_width = jw;
+    g_height = jh;
     g_ts = now_ms();
     g_seq++;
     uint32_t seq = g_seq;
@@ -87,7 +95,8 @@ int stream_pip_upload_native(const uint8_t *jpeg, size_t len) {
     if (!jpeg || len < 4 || len > PIP_MAX_BYTES) return -1;
     if (jpeg[0] != 0xff || jpeg[1] != 0xd8) return -1;
     if (jpeg[len - 2] != 0xff || jpeg[len - 1] != 0xd9) return -1;
-    if (!jpeg_dimensions_ok(jpeg, len)) return -1;
+    int jw = 0, jh = 0;
+    if (!jpeg_dimensions_ok(jpeg, len, &jw, &jh)) return -1;
     uint8_t *copy = (uint8_t *)malloc(len);
     if (!copy) return -1;
     memcpy(copy, jpeg, len);
@@ -98,6 +107,8 @@ int stream_pip_upload_native(const uint8_t *jpeg, size_t len) {
     free(g_jpeg);
     g_jpeg = copy;
     g_len = len;
+    g_width = jw;
+    g_height = jh;
     g_ts = now_ms();
     g_seq++;
     g_native = 1;
@@ -116,6 +127,8 @@ void stream_pip_native_end(void) {
     free(g_jpeg);
     g_jpeg = NULL;
     g_len = 0;
+    g_width = 0;
+    g_height = 0;
     g_ts = 0;
     pthread_mutex_unlock(&g_mtx);
     if (was) slog("[native] PS5 decoder stopped feeding the PiP\n");
@@ -135,6 +148,8 @@ void stream_pip_clear(void) {
     free(g_jpeg);
     g_jpeg = NULL;
     g_len = 0;
+    g_width = 0;
+    g_height = 0;
     g_ts = 0;
     pthread_mutex_unlock(&g_mtx);
     if (had) slog("[pip] overlay frame cleared\n");
@@ -152,6 +167,15 @@ uint32_t stream_pip_seq(void) {
     uint32_t seq = g_seq;
     pthread_mutex_unlock(&g_mtx);
     return seq;
+}
+
+void stream_pip_get_size(int *width, int *height) {
+    if (width) *width = 0;
+    if (height) *height = 0;
+    pthread_mutex_lock(&g_mtx);
+    if (width) *width = g_width;
+    if (height) *height = g_height;
+    pthread_mutex_unlock(&g_mtx);
 }
 
 int stream_pip_copy_jpeg(uint8_t **out, size_t *out_len) {

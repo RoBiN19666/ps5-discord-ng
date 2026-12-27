@@ -40,6 +40,7 @@ static uintptr_t g_cave_addr = 0;
 static uintptr_t g_ac_dst    = 0;
 static uintptr_t g_ov_dst    = 0;
 static int       g_was_fresh = 0;
+static int       g_was_updated = 0;
 
 /* Zero-fill dst while SceShellUI is attached (PT_IO write). The live writer
  * (kernel_proc_copyin, page-table walk) can only write pages already backed by
@@ -62,10 +63,15 @@ void hermes_ui_reset(void) {
     g_ac_dst    = 0;
     g_ov_dst    = 0;
     g_was_fresh = 0;
+    g_was_updated = 0;
 }
 
 int hermes_ui_was_fresh(void) {
     return g_was_fresh;
+}
+
+int hermes_ui_was_updated(void) {
+    return g_was_updated;
 }
 
 /* Signature bytes for libhermes-0.11.sprx runtime discovery (firmware-independent) */
@@ -352,6 +358,7 @@ static const char PRELUDE_OV[] =
 "      var cfg=p.cfg||{};"
 "      var en=cfg.pip_enabled!==false&&!!cfg.pip_active;"
 "      var st=R.useState({a:null,b:null,active:0,loading:-1,pending:null}),buf=st[0],setBuf=st[1];"
+"      var dst=R.useState(null),pipDim=dst[0],setPipDim=dst[1];"
 "      var lastSeq=R.useRef(0);"
 "      var sus=R.useState({known:false,overlaid:false,seen:false}),sys=sus[0],setSys=sus[1];"
 "      R.useEffect(function(){"
@@ -363,6 +370,7 @@ static const char PRELUDE_OV[] =
 "          fetch(PIP_API+'?meta=1').then(function(r){return r.json();}).then(function(j){"
 "            busy=false;"
 "            if(!alive||!j)return;"
+"            if(j.width>0&&j.height>0){setPipDim(function(prev){return (prev&&prev.w===j.width&&prev.h===j.height)?prev:{w:j.width,h:j.height};});}"
 "            if(typeof j.system_ui_known==='boolean'){"
 "              var nk=j.system_ui_known===true,no=j.system_ui===true,ns=j.system_ui_seen===true;"
 "              setSys(function(prev){return (prev.known===nk&&prev.overlaid===no&&prev.seen===ns)?prev:{known:nk,overlaid:no,seen:ns};});"
@@ -415,7 +423,21 @@ static const char PRELUDE_OV[] =
 "      var psize=(wantFull&&!full)?'large':cfg.pip_size;"
 "      var psz={small:[320,180],medium:[480,270],large:[640,360]};"
 "      var pd=psz[psize]||psz.medium;"
-"      var box=full?{position:'absolute',top:0,left:0,right:0,bottom:0,width:'100%',height:'100%',borderRadius:0,overflow:'hidden',backgroundColor:'#000',borderWidth:0,zIndex:10}:{position:'absolute',width:pd[0],height:pd[1],borderRadius:12,overflow:'hidden',backgroundColor:'#000',borderWidth:2,borderColor:'rgba(255,255,255,0.22)',zIndex:10};"
+"      var ar=(pipDim&&pipDim.w>0&&pipDim.h>0)?pipDim.w/pipDim.h:0;"
+"      var scrW=0,scrH=0;"
+"      try{if(RN.Dimensions&&typeof RN.Dimensions.get==='function'){var win=RN.Dimensions.get('window');if(win){scrW=win.width||0;scrH=win.height||0;}}}catch(e){}"
+"      var imgMode='contain';"
+"      var box;"
+"      if(full){"
+"        var fw=0,fh=0;"
+"        if(ar>0&&scrW>0&&scrH>0){fw=scrW;fh=Math.round(fw/ar);if(fh>scrH){fh=scrH;fw=Math.round(fh*ar);}}"
+"        if(fw>0&&fh>0){box={position:'absolute',width:fw,height:fh,left:Math.round((scrW-fw)/2),top:Math.round((scrH-fh)/2),borderRadius:0,overflow:'hidden',backgroundColor:'#000',borderWidth:0,zIndex:10};}"
+"        else{box={position:'absolute',top:0,left:0,right:0,bottom:0,width:'100%',height:'100%',borderRadius:0,overflow:'hidden',backgroundColor:'#000',borderWidth:0,zIndex:10};imgMode='cover';}"
+"      }else{"
+"        var bw=pd[0],bh=pd[1];"
+"        if(ar>0){bh=Math.round(bw/ar);if(bh>pd[1]){bh=pd[1];bw=Math.round(bh*ar);}}"
+"        box={position:'absolute',width:bw,height:bh,borderRadius:12,overflow:'hidden',backgroundColor:'#000',borderWidth:2,borderColor:'rgba(255,255,255,0.22)',zIndex:10};"
+"      }"
 "      if(!full){"
 "        if(cfg.pip_pos==='topLeft'){box.top=24;box.left=24;}"
 "        else if(cfg.pip_pos==='bottomLeft'){box.bottom=24;box.left=24;}"
@@ -426,8 +448,8 @@ static const char PRELUDE_OV[] =
 "      if(shown===1&&!b)shown=0;"
 "      if(shown===0&&!a&&b)shown=1;"
 "      var fill={position:'absolute',top:0,left:0,right:0,bottom:0,width:'100%',height:'100%'};"
-"      var ai=a?J.jsx(Image,{source:a.src,resizeMode:'contain',onLoad:function(){loaded(0);},onError:function(){failed(0);},style:fill},'a'):null;"
-"      var bi=b?J.jsx(Image,{source:b.src,resizeMode:'contain',onLoad:function(){loaded(1);},onError:function(){failed(1);},style:fill},'b'):null;"
+"      var ai=a?J.jsx(Image,{source:a.src,resizeMode:imgMode,onLoad:function(){loaded(0);},onError:function(){failed(0);},style:fill},'a'):null;"
+"      var bi=b?J.jsx(Image,{source:b.src,resizeMode:imgMode,onLoad:function(){loaded(1);},onError:function(){failed(1);},style:fill},'b'):null;"
 "      var kids=shown===0?[bi,ai]:[ai,bi];"
 "      if(full&&Text)kids.push(J.jsx(View,{style:{position:'absolute',top:18,left:18,zIndex:2,backgroundColor:'rgba(8,10,14,0.72)',borderRadius:10,paddingHorizontal:12,paddingVertical:7},children:J.jsx(Text,{style:{color:'#fff',fontSize:fsSm},numberOfLines:1,children:'PS button: Game Base / Stop'},'t')},'hint'));"
 "      return J.jsx(View,{pointerEvents:'none',style:box,children:kids},'pip');"
@@ -797,6 +819,8 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
                       fn_remote_mmap_rwx_t r_mmap,
                       fn_remote_read_t r_read,
                       fn_remote_write_t r_write) {
+    g_was_fresh = 0;
+    g_was_updated = 0;
     enable_active_speaker_overlay(shell_pid, r_read, r_write);
     uint32_t h_hermes = 0;
     if (kernel_dynlib_handle(shell_pid, "libhermes-0.11.sprx", &h_hermes) != 0) {
@@ -825,6 +849,7 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
     if (cur_slot >= HB_SYM_HOOK_EVAL_JS &&
         r_read(shell_pid, (uintptr_t)(cur_slot - HB_SYM_HOOK_EVAL_JS), probe, 8) == 0 &&
         memcmp(probe, "DSCNGHB2", 8) == 0) {
+        int updated = 0;
         g_cave_addr = (uintptr_t)(cur_slot - HB_SYM_HOOK_EVAL_JS);
         uint64_t dst = 0, odst = 0;
         if (r_read(shell_pid, g_cave_addr + CTX_AC_DST_PTR, &dst, 8) == 0) g_ac_dst = (uintptr_t)dst;
@@ -837,6 +862,7 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
         if (live && r_read(shell_pid, g_cave_addr + code_off, live, code_len) == 0 &&
             memcmp(live, hermes_cave_bin + code_off, code_len) != 0) {
             int ok = r_write(shell_pid, g_cave_addr + code_off, hermes_cave_bin + code_off, code_len) == 0;
+            if (ok) updated = 1;
             slog("[hermes_ui] %s stale cave code at %#lx\n", ok ? "refreshed" : "FAILED to refresh",
                  (unsigned long)g_cave_addr);
         }
@@ -862,6 +888,7 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
                 uint64_t nlen = (uint64_t)pres[pi].len;
                 int ok = (r_write(shell_pid, g_cave_addr + pres[pi].off, pres[pi].src, pres[pi].len + 1) == 0 &&
                           r_write(shell_pid, g_cave_addr + pres[pi].sz_off, &nlen, 8) == 0);
+                if (ok) updated = 1;
                 slog("[hermes_ui] %s %s (%zu B) at %#lx\n",
                      ok ? "refreshed" : "FAILED to refresh", pres[pi].name, pres[pi].len,
                      (unsigned long)(g_cave_addr + pres[pi].off));
@@ -897,6 +924,7 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
         }
 
         g_was_fresh = 0;
+        g_was_updated = updated;
         slog("[hermes_ui] already installed at vslot=%#lx -> %#lx (cave=%#lx ac_dst=%#lx ov_dst=%#lx)\n",
              (unsigned long)vslot, (unsigned long)cur_slot,
              (unsigned long)g_cave_addr, (unsigned long)g_ac_dst, (unsigned long)g_ov_dst);

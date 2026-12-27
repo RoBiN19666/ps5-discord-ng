@@ -175,13 +175,16 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
   function tvFrame() {
     if (!tvOn || tvBusy || stopped || !vq || !video.videoWidth || video.readyState < 2) return;
     const vw = video.videoWidth, vh = video.videoHeight;
-    const scale = Math.min(tvCanvas.width / vw, tvCanvas.height / vh);
-    const dw = Math.max(1, Math.round(vw * scale));
-    const dh = Math.max(1, Math.round(vh * scale));
+    /* Keep the relayed JPEG at the video's own aspect ratio. */
+    const scale = Math.min(640 / vw, 360 / vh);
+    const cw = Math.max(1, Math.round(vw * scale));
+    const ch = Math.max(1, Math.round(vh * scale));
+    if (tvCanvas.width !== cw || tvCanvas.height !== ch) {
+      tvCanvas.width = cw;
+      tvCanvas.height = ch;
+    }
     try {
-      tvCtx.fillStyle = '#000';
-      tvCtx.fillRect(0, 0, tvCanvas.width, tvCanvas.height);
-      tvCtx.drawImage(video, (tvCanvas.width - dw) / 2, (tvCanvas.height - dh) / 2, dw, dh);
+      tvCtx.drawImage(video, 0, 0, cw, ch);
     } catch (e) {
       tvFailed('Could not capture video for the PS5 PiP.');
       return;

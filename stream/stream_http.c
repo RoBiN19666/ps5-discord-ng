@@ -766,15 +766,18 @@ static void handle_client(int cfd) {
             char meta[1024], name[128], jname[1024];
             int sysui = stream_gw_system_ui_state();
             int seen = stream_gw_system_ui_seen();
+            int pip_w = 0, pip_h = 0;
+            stream_pip_get_size(&pip_w, &pip_h);
             name[0] = '\0';
             stream_view_get_name(name, sizeof(name));
             json_escape(name, jname, sizeof(jname));
             int mlen = snprintf(meta, sizeof(meta),
                                 "{\"seq\":%u,\"system_ui\":%s,\"system_ui_known\":%s,"
-                                "\"system_ui_seen\":%s,\"name\":\"%s\"}",
+                                "\"system_ui_seen\":%s,\"width\":%d,\"height\":%d,"
+                                "\"name\":\"%s\"}",
                                 stream_pip_seq(), sysui == 1 ? "true" : "false",
                                 sysui >= 0 ? "true" : "false",
-                                seen ? "true" : "false", jname);
+                                seen ? "true" : "false", pip_w, pip_h, jname);
             if (mlen > 0) send_json_snprintf(cfd, 200, meta, sizeof(meta), mlen);
             else send_http(cfd, 500, "application/json", "{\"seq\":0}", strlen("{\"seq\":0}"));
         } else {

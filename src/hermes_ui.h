@@ -28,4 +28,8 @@ void hermes_ui_reset(void);
 /* Returns 1 if the last hermes_ui_install() freshly hooked vslot (not already installed). */
 int hermes_ui_was_fresh(void);
 
+/* Returns 1 if the last hermes_ui_install() refreshed cave code or a JS prelude
+ * in an already-installed hook.  ShellUI needs a reload to evaluate it. */
+int hermes_ui_was_updated(void);
+
 #endif

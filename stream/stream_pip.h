@@ -33,6 +33,9 @@ int stream_pip_is_fresh(void);
 /* Monotonic PiP frame counter (used by the lean metadata poll). */
 uint32_t stream_pip_seq(void);
 
+/* Dimensions of the current JPEG (0 if no fresh frame). */
+void stream_pip_get_size(int *width, int *height);
+
 /* {"seq":N,"jpeg":"<base64>"} while fresh, otherwise {"seq":0}.
  * Allocates a NUL-terminated buffer into *out (caller frees). */
 int stream_pip_get_json_alloc(char **out);
