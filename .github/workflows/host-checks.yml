@@ -66,6 +66,13 @@ jobs:
       - name: Build and run H.264 depacketizer ASan fuzz test
         run: bash probes/run_h264_rx_tests.sh
 
+  dave:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build host DAVE and run end-to-end MLS/media test
+        run: bash probes/run_dave_host_tests.sh
+
   rtp:
     runs-on: ubuntu-latest
     steps:

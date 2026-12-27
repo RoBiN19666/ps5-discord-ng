@@ -71,7 +71,7 @@ Download the latest `ps5-discord-ng.elf` from [GitHub Releases](https://github.c
 > [!IMPORTANT]
 > **Updating the payload:** replacing `ps5-discord-ng.elf` does not replace the copy already running in memory. After installing a new build, a **full console reboot** is the reliable way to apply it. Re-running the ELF through the exploit loader is not always enough: hooks/caves left in the still-running SceShellUI/SceDiscordDaemon can leave Go Live unable to start until the next reboot. The **Reload PS5 UI** button only restarts SceShellUI and re-hooks the currently running payload; it does not load a new ELF.
 
-> **27t build:** this branch is merged with the current upstream `main` (`beba7ba`, upstream 26.12.26b). The upstream 1440p30/4K30 presets, WebSocket/parse fixes, PlayStation presence label and dependency/license documentation are included, together with this fork's stream-viewing, audit-hardening, native notification, sound and UI work. 27s adds Edge264 input-buffer padding, the worker-thread teardown fix and an ASan integration test; 27t adds a host ASan fuzz test for the H.264 RTP depacketizer.
+> **27u build:** this branch is merged with the current upstream `main` (`beba7ba`, upstream 26.12.26b). The upstream 1440p30/4K30 presets, WebSocket/parse fixes, PlayStation presence label and dependency/license documentation are included, together with this fork's stream-viewing, audit-hardening, native notification, sound and UI work. 27s adds Edge264 input-buffer padding, the worker-thread teardown fix and an ASan integration test; 27t adds a host ASan fuzz test for the H.264 RTP depacketizer; 27u adds a host end-to-end DAVE MLS/media self-test.
 
 > [!WARNING]
 > **Use the QR code to sign in.** Pasting a token copied from a browser can get your Discord account disabled for "suspicious activity", because Discord sees the same session active in two places at once. The collapsible **Manual token** option is only a fallback if QR sign-in keeps failing, and asks you to confirm that risk before saving.
@@ -284,7 +284,7 @@ HBC_TOOLS_DIR=/path/to/hbc-tools HBC_DUMPS_DIR=/path/to/dumps node native_ui/bui
 
 `HBC_TOOLS_DIR` holds `hbc.js`, `hbc_rebuild.js` and `make_delta.js`. `HBC_DUMPS_DIR` has one folder per firmware (e.g. `13.20/rnps/NPXS40036.hbc`).
 
-Host-side checks used by CI include `node scripts/check_js.mjs`, `bash probes/run_mp4_tests.sh`, `bash probes/run_edge264_tests.sh`, `bash probes/run_h264_rx_tests.sh`, and the JSON/HTTP/RTP self-tests wired in `.github/workflows/host-checks.yml`.
+Host-side checks used by CI include `node scripts/check_js.mjs`, `bash probes/run_mp4_tests.sh`, `bash probes/run_edge264_tests.sh`, `bash probes/run_h264_rx_tests.sh`, `bash probes/run_dave_host_tests.sh`, and the JSON/HTTP/RTP self-tests wired in `.github/workflows/host-checks.yml`.
 
 **Source layout:**
 
