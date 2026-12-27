@@ -319,6 +319,7 @@ struct VideoRx {
     int broken;
     int need_keyframe;
     uint64_t last_pkt_ms;
+    uint64_t last_frame_ms;
     uint64_t last_pli_ms;
     std::vector<uint8_t> frame;
     std::vector<uint8_t> nalu;
@@ -338,7 +339,7 @@ struct VideoRx {
     uint32_t stat_pkts, stat_frames, stat_seq_gap, stat_reorder, stat_ts_gap, stat_idr_frames;
 
     VideoRx() : have_seq(0), next_seq(0), broken(1), need_keyframe(1),
-                last_pkt_ms(0), last_pli_ms(0), fu_active(0), frame_has_idr(0),
+                last_pkt_ms(0), last_frame_ms(0), last_pli_ms(0), fu_active(0), frame_has_idr(0),
                 frame_ts(0), frame_has_ts(0), have_base(0), base_ts(0),
                 have_last_ts(0), last_ts(0), last_dur(3000),
                 video_ssrc_known(0), frame_ready(0), stat_pkts(0), stat_frames(0),
@@ -450,6 +451,7 @@ struct VideoRx {
             out_ts = frame_ts;
             out_idr = frame_has_idr;
             frame_ready = 1;
+            last_frame_ms = now_ms();
             stat_frames++;
             if (frame_has_idr) stat_idr_frames++;
             return 1;
@@ -849,6 +851,22 @@ static void watch_thread_main(void) {
                  v->stat_pkts, v->stat_frames, v->stat_seq_gap, v->stat_reorder,
                  v->stat_ts_gap, v->stat_idr_frames, v_broken_drop, dave_video_fail,
                  rx_rtx, rx_audio, rtp_recv_err, v->broken, v->need_keyframe);
+        }
+
+        /* A friend can stop Go Live while the RTC voice session stays open.
+         * In that case the SFU can simply stop sending video and a STREAM_DELETE
+         * may never reach the main gateway.  Do not leave a black PiP and an
+         * active watch behind: close the watch after 10 s without video packets
+         * (and also after 10 s without a complete access unit). */
+        if (live_since && v->last_pkt_ms && t - v->last_pkt_ms >= 10000) {
+            failed = 1;
+            snprintf(errmsg, sizeof(errmsg), "Stream video stopped");
+            break;
+        }
+        if (live_since && v->last_frame_ms && t - v->last_frame_ms >= 10000) {
+            failed = 1;
+            snprintf(errmsg, sizeof(errmsg), "Stream video stopped");
+            break;
         }
 
         /* Watchdog for an abandoned browser page. */
