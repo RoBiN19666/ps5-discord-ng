@@ -151,6 +151,7 @@ size_t g_compute_mem_size = 0;
 
 const char *kNativeDisablePath = "/data/discord-ng/disable_native_watch";
 const char *kNativeGuardPath = "/data/discord-ng/native_watch.pending";
+const char *kNativeHwOptInPath = "/data/discord-ng/enable_native_hw";
 
 void write_marker(const char *path) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -936,20 +937,26 @@ extern "C" {
 void stream_native_init(void) {
     if (g_init_done) return;
     g_init_done = true;
-    /* Emergency escape hatch for consoles where the hardware decoder cannot
-     * be used safely: create this empty file (and reload the payload) to keep
-     * the browser viewer working while native PiP stays disabled. */
-    if (marker_exists(kNativeDisablePath)) {
-        slog("[native] native watch decoder disabled by /data/discord-ng/disable_native_watch\n");
-        return;
-    }
     size_t direct_size = sceKernelGetDirectMemorySize();
     slog("[native] direct memory pool=%llu KiB\n",
          (unsigned long long)(direct_size >> 10));
     /* VideoDec2 needs ~110 MiB of GPU direct memory for a 1080p session.
-     * Payload processes have 0 here; use the CPU decoder in that case and
-     * leave AGC/VideoDec2 completely untouched. */
-    if (direct_size < (128u << 20)) {
+     * It can also block indefinitely in sceVideodec2AllocateComputeQueue on
+     * 13.60 when launched from a background payload (27x live log:
+     * "allocating videodec compute queue" with no completion, then every AU
+     * overflowing the queue while the video thread stayed stuck).  Keep the
+     * default on the proven bundled Edge264 decoder and make VideoDec2 an
+     * explicit opt-in for consoles where it is known to complete. */
+    bool hw_opt_in = marker_exists(kNativeHwOptInPath);
+    if (marker_exists(kNativeDisablePath)) {
+        /* Keep the old marker as a hardware opt-out, not a disable of native
+         * PiP itself.  The overlay's PiP switch remains the user-facing way
+         * to turn the native decoder off. */
+        hw_opt_in = false;
+        slog("[native] VideoDec2 disabled by %s; software decoder selected\n",
+             kNativeDisablePath);
+    }
+    if (!hw_opt_in || direct_size < (128u << 20)) {
         if (marker_exists(kNativeGuardPath)) {
             unlink(kNativeGuardPath);
             slog("[native] clearing stale VideoDec2 guard; software decoder selected\n");
@@ -959,7 +966,8 @@ void stream_native_init(void) {
         int mrc = sceSysmoduleLoadModule(207);
         int arc = sceAudioOutInit();
         slog("[native] software H.264 decoder (edge264) selected; "
-             "module207=%#x sceAudioOutInit=%#x\n", mrc, arc);
+             "hardware_opt_in=%d module207=%#x sceAudioOutInit=%#x\n",
+             hw_opt_in ? 1 : 0, mrc, arc);
         return;
     }
     if (marker_exists(kNativeGuardPath)) {

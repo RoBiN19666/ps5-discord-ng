@@ -113,6 +113,12 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const post = (url, opts) => fetch(url, Object.assign({method:'POST'}, opts || {}));
+  const fetchTimed = async (url, opts, ms) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    try { return await fetch(url, Object.assign({}, opts || {}, {signal: ctl.signal})); }
+    finally { clearTimeout(timer); }
+  };
   const dngBeacon = url => {
     try { fetch(url, {method:'POST', keepalive:true}).catch(() => {}); } catch (e) {}
   };
@@ -317,16 +323,24 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
   }
 
   async function getInfo() {
-    const r = await fetch('/api/watch/info', {cache:'no-store'});
+    const r = await fetchTimed('/api/watch/info', {cache:'no-store'}, 5000);
     if (!r.ok) throw new Error('Cannot reach the PS5');
     return r.json();
   }
 
   async function startWatch() {
     if (!key) { fail('No stream selected', 'Open a stream from the Discord NG panel.'); return; }
+    const startDeadline = performance.now() + 12000;
     for (let attempt = 0; attempt < 20; attempt++) {
       if (stopped) return;
-      const r = await post('/api/watch/start?key=' + encodeURIComponent(key));
+      if (performance.now() > startDeadline) break;
+      let r;
+      try {
+        r = await fetchTimed('/api/watch/start?key=' + encodeURIComponent(key), {method:'POST'}, 8000);
+      } catch (e) {
+        await sleep(500);
+        continue;
+      }
       let d = {};
       try { d = await r.json(); } catch (e) {}
       if (r.ok && d.ok) {
