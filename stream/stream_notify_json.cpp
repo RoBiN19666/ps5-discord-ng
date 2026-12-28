@@ -21,6 +21,24 @@ uint64_t notification_id(const std::string &key) {
     return h ? h : 1;
 }
 
+void parse_stream_key(const std::string &key, std::string &channel, std::string &guild) {
+    channel.clear();
+    guild.clear();
+    if (key.rfind("call:", 0) == 0) {
+        size_t a = 5;
+        size_t b = key.find(':', a);
+        if (b != std::string::npos) channel = key.substr(a, b - a);
+    } else if (key.rfind("guild:", 0) == 0) {
+        size_t a = 6;
+        size_t b = key.find(':', a);
+        if (b != std::string::npos) {
+            guild = key.substr(a, b - a);
+            size_t c = key.find(':', b + 1);
+            if (c != std::string::npos) channel = key.substr(b + 1, c - b - 1);
+        }
+    }
+}
+
 } // namespace
 
 extern "C" int stream_notify_build_json(const char *name, const char *stream_key,
@@ -68,9 +86,21 @@ extern "C" int stream_notify_build_json(const char *name, const char *stream_key
         }
         actions.push_back({
             {"actionName", "Open Discord"},
-            {"actionType", "DeepLink"},
+            {"actionType", "ActionCardLink"},
             {"defaultFocus", !((token_full && *token_full) || (token_pip && *token_pip))},
-            {"parameters", {{"actionUrl", "psgm:play?id=NPXS40036"}}}
+            {"parameters", {{"type", "ActionCardDiscordInfo"},
+                            {"param", [&]() {
+                                std::string channel, guild;
+                                parse_stream_key(stream_key, channel, guild);
+                                return json{
+                                    {"discordChannelId", channel},
+                                    {"discordVoiceChatChannelId", channel},
+                                    {"discordVoiceChatGuildId", guild},
+                                    {"discordGuildId", guild},
+                                    {"discordChannelName", name},
+                                    {"screen", guild.empty() ? "dm-info" : "server-info"}
+                                };
+                            }()}}}
         });
         view["actions"] = actions;
 

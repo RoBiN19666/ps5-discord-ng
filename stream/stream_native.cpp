@@ -504,6 +504,7 @@ static uint64_t pip_frame_interval_ms() {
             v = (uint64_t)(1000 / fps);
         fclose(f);
     }
+    slog("[native] pip frame interval %llu ms\n", (unsigned long long)v);
     cached.store(v, std::memory_order_relaxed);
     return v;
 }

@@ -50,8 +50,10 @@ int main() {
               "http://127.0.0.1:8099/api/notify/watch?t=cafebabe&mode=pip",
               "PiP action URL");
         check(view["actions"][2]["actionName"] == "Open Discord", "open discord action");
-        check(view["actions"][2]["parameters"]["actionUrl"] == "psgm:play?id=NPXS40036",
-              "open discord URL");
+        check(view["actions"][2]["parameters"]["type"] == "ActionCardDiscordInfo",
+              "open discord action card type");
+        check(view["actions"][2]["parameters"]["param"]["discordChannelId"] == "123",
+              "open discord channel param");
         check(j["createdDateTime"].is_string(), "timestamp");
         check(j["isSummaryProhibited"] == true, "notification stays standalone");
         check(j["localNotificationId"].is_string() && !j["localNotificationId"].get<std::string>().empty(),

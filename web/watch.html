@@ -496,6 +496,13 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
     setStatus('Live', 'live');
     showOverlay('Tap to play', 'Playback is ready.',
                 {spin:false, play:true, mute: wantAudio});
+    /* A video-only stream has no audio track to need a user gesture.  Start it
+     * muted immediately; if the browser still refuses autoplay the Tap to play
+     * overlay remains available. */
+    if (!wantAudio) {
+      video.muted = true;
+      video.play().then(() => hideOverlay()).catch(() => {});
+    }
 
     fetchStream('/api/watch/video.m4s', vq, 'Video').then(() => {
       stopTv(true);
@@ -536,7 +543,9 @@ video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-we
         } catch (e) {}
       }
     });
-    video.addEventListener('waiting', () => { if (!stopped) setStatus('Buffering…', ''); });
+    video.addEventListener('waiting', () => {
+      if (!stopped && !overlay.classList.contains('show')) setStatus('Buffering…', '');
+    });
     video.addEventListener('timeupdate', () => {
       video.dataset.time = video.currentTime.toFixed(2);
       if (Math.abs(video.currentTime - lastCt) > 0.2) {
