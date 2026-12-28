@@ -180,9 +180,7 @@ footer a:hover,.link:hover{color:var(--text)}
       <div><div class="t">Include voice chat in video clips</div><div class="d">Record Discord friends' voices in PS5 video clips. Rejoin voice after changing (may echo friends during Go Live).</div></div>
       <span class="switch"><input type="checkbox" id="voiceClips"><i></i></span>
     </label>
-    <div class="hint hidden" id="vcHint">Reload the PS5 UI, then open the Discord <b>Voice Chat</b> action-card panel on the PS5 (the mute/deafen/Go Live panel) to activate Go Live and web voice controls. Running games stay open.
-      <div style="margin-top:8px"><button class="btn btn-quiet" id="btnReloadUi" style="padding:8px 14px;font-size:13px">Reload PS5 UI</button></div>
-    </div>
+    <div class="hint hidden" id="vcHint">If this panel was just updated, reboot the PS5 and then open the Discord <b>Voice Chat</b> action-card panel (the mute/deafen/Go Live panel) to activate Go Live and web voice controls. Do not use a ShellUI-only reload for updates: it can leave the Voice Overlay/PiP prelude unpatched until the next full reboot.</div>
   </section>
 
   <section class="card">
@@ -195,7 +193,7 @@ footer a:hover,.link:hover{color:var(--text)}
     <div class="row" style="margin-top:10px">
       <button class="btn btn-quiet" id="btnRefreshChats" style="padding:8px 14px;font-size:13px">Refresh chats</button>
     </div>
-    <div class="hint hidden" id="dmHint">Web dialing is waiting for the PS5 Discord Voice Chat bridge. Open the <b>Voice Chat</b> action-card panel on the PS5 (the mute/deafen/Go Live panel), or press <b>Reload PS5 UI</b> in the Voice channel card above; then this button becomes clickable.</div>
+    <div class="hint hidden" id="dmHint">Web dialing is waiting for the PS5 Discord Voice Chat bridge. Open the <b>Voice Chat</b> action-card panel on the PS5 (the mute/deafen/Go Live panel); if it is still not picked up after a UI update, reboot the PS5. Then this button becomes clickable.</div>
   </section>
 
   <section class="card">
@@ -315,7 +313,6 @@ footer a:hover,.link:hover{color:var(--text)}
   <footer>
     <span>ps5-discord-ng @VERSION@</span>
     <div class="links">
-      <button class="link" id="btnReloadUiBottom">Reload PS5 UI</button>
       <a href="/api/log">Download log</a>
       <a href="/api/log?prev=1">Download previous log</a>
       <button class="link danger" id="btnOut">Sign out</button>
@@ -680,17 +677,6 @@ $('btnWatchStop').onclick = async () => {
   loadStreams();
   setTimeout(() => { $('btnWatchStop').disabled = false; }, 500);
 };
-async function reloadShellUi(b) {
-  b.disabled = true; b.textContent = 'Reloading…';
-  try {
-    const r = await fetch('/api/reload_shellui', {method:'POST', headers:{'X-DNG-Action':'reload_shellui'}});
-    const d = await r.json();
-    if (!d.ok) alert(d.message || 'Reload failed.');
-  } catch (e) {}
-  setTimeout(() => { b.disabled = false; b.textContent = 'Reload PS5 UI'; refresh(); }, 6000);
-}
-$('btnReloadUi').onclick = () => reloadShellUi($('btnReloadUi'));
-$('btnReloadUiBottom').onclick = () => reloadShellUi($('btnReloadUiBottom'));
 $('sfxTest').onclick = async () => {
   $('sfxTest').disabled = true;
   let j = {};
