@@ -304,14 +304,6 @@ footer a:hover,.link:hover{color:var(--text)}
         <input type="hidden" id="pipPanY" value="0">
         <button class="btn btn-quiet btn-sm" id="pipViewReset" type="button">Reset view</button>
       </div>
-      <div class="field">
-        <label class="lbl" for="streamVol">Stream volume <span id="streamVolVal">80%</span></label>
-        <input type="range" id="streamVol" min="0" max="100" step="1" value="80">
-      </div>
-      <label class="toggle">
-        <div><div class="t">Mute stream</div><div class="d">Mute the audio in the browser viewer.</div></div>
-        <span class="switch"><input type="checkbox" id="streamMuted"><i></i></span>
-      </label>
     </div>
     <div class="muted hidden" id="ovNone">The voice overlay isn't available on this firmware.</div>
   </section>
@@ -629,10 +621,6 @@ async function loadOverlay() {
     $('pipPanX').value = String(o.pip_pan_x || 0);
     $('pipPanY').value = String(o.pip_pan_y || 0);
     renderPanPreview();
-    const vol = (typeof o.volume === 'number') ? o.volume : 80;
-    $('streamVol').value = vol;
-    $('streamVolVal').textContent = vol + '%';
-    $('streamMuted').checked = !!o.muted;
   } catch (e) {}
 }
 
@@ -730,9 +718,7 @@ function saveOverlay() {
        '&pip_pos=' + encodeURIComponent(pipPos) + '&pip_size=' + encodeURIComponent($('pipSize').value) +
        '&pip_zoom=' + encodeURIComponent($('pipZoom').value) +
        '&pip_pan_x=' + encodeURIComponent($('pipPanX').value) +
-       '&pip_pan_y=' + encodeURIComponent($('pipPanY').value) +
-       '&volume=' + encodeURIComponent($('streamVol').value) +
-       '&muted=' + ($('streamMuted').checked ? 1 : 0));
+       '&pip_pan_y=' + encodeURIComponent($('pipPanY').value));
 }
 
 $('btnLive').onclick = async () => {
@@ -803,10 +789,6 @@ $('pipViewReset').onclick = () => {
   renderPanPreview();
   saveOverlay();
 };
-$('streamVol').oninput = () => { $('streamVolVal').textContent = $('streamVol').value + '%'; };
-$('streamVol').onchange = saveOverlay;
-$('streamMuted').onchange = saveOverlay;
-
 $('btnOut').onclick = async () => {
   if (!confirm('Sign out of Discord on this PS5?\n\nYou will be taken back to the sign-in page.')) return;
   let d = {ok:false, message:"Couldn't reach the PS5."};
