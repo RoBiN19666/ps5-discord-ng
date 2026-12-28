@@ -20,14 +20,14 @@ License texts for the libraries are in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LI
 
 Edge264 is vendored under `third_party/edge264`; its upstream commit is recorded in `SOURCE_COMMIT.txt`, and the host-checks workflow verifies that this file and its BSD license are present. Local teardown backports are listed in `third_party/edge264/LOCAL_PATCHES.md`. Update all Edge264 sources together and update the recorded commit and local-patch notes when bumping it.
 
-## Discord interface assets
+## Discord notification asset
 
-The ELF embeds four original Discord interface sounds (`stream/sounds/*.pcm`)
-and the Discord notification icon (`stream/sounds/discord_notify.png`). Sources,
-hash values and provenance are in [`stream/sounds/README.md`](stream/sounds/README.md).
-These files are the property of Discord, Inc. and are not covered by the MIT
-license of this repository; they are included for compatibility with the
-Discord client. Builds that redistribute the ELF should review that note.
+The ELF embeds the Discord notification icon
+(`stream/sounds/discord_notify.png`). Its provenance is in
+[`stream/sounds/README.md`](stream/sounds/README.md). The icon is the property
+of Discord, Inc. and is not covered by the MIT license of this repository; it is
+included for compatibility with the Discord client. Builds that redistribute
+the ELF should review that note.
 
 The script makes two small source changes: BoringSSL gets its random bytes from `arc4random_buf` instead of `getentropy`, and two mlspp libraries this project doesn't use are left out of the build.
 

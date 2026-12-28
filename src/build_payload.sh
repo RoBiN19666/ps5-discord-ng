@@ -52,28 +52,18 @@ OBJS+=("$BUILD/stream_view.o")
 "$CXX" $CXXFLAGS -c "$STREAM/stream_native.cpp" -o "$BUILD/stream_native.o"
 OBJS+=("$BUILD/stream_native.o")
 
-"$CXX" $CXXFLAGS -c "$STREAM/stream_sfx.cpp" -o "$BUILD/stream_sfx.o"
-OBJS+=("$BUILD/stream_sfx.o")
-
 "$CXX" $CXXFLAGS -c "$STREAM/stream_notify.cpp" -o "$BUILD/stream_notify.o"
 OBJS+=("$BUILD/stream_notify.o")
 
 "$CXX" $CXXFLAGS -c "$STREAM/stream_notify_json.cpp" -o "$BUILD/stream_notify_json.o"
 OBJS+=("$BUILD/stream_notify_json.o")
 
-# Discord-style interface cues and the notification icon are embedded as raw
-# assets so playback and notifications work without reading the flash FS.
+# The notification icon is embedded as a raw asset so the native notification
+# works without reading the flash FS.
 ASSETS_ASM="$BUILD/dng_assets.S"
 {
     echo '    .section .rodata'
     echo '    .balign 4'
-    for n in user_join user_leave stream_started stream_ended; do
-        echo "    .global dng_sfx_${n}"
-        echo "dng_sfx_${n}:"
-        echo "    .incbin \"$STREAM/sounds/${n}.pcm\""
-        echo "    .global dng_sfx_${n}_end"
-        echo "dng_sfx_${n}_end:"
-    done
     echo '    .global dng_notify_icon'
     echo 'dng_notify_icon:'
     echo "    .incbin \"$STREAM/sounds/discord_notify.png\""

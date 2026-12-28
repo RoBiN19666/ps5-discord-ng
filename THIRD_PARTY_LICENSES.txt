@@ -498,12 +498,11 @@ GNU General Public License, version 3 or later, unless a file says otherwise.
 See licenses/GPL-3.0.txt
 
 ================================================================================
-Discord interface sounds and notification icon - Discord, Inc.
+Discord notification icon - Discord, Inc.
 ================================================================================
 
-The four cues in stream/sounds/*.pcm and the notification icon
-stream/sounds/discord_notify.png are assets of Discord, Inc.  They are bundled
-for compatibility with the Discord client and are not covered by this
-repository's MIT license.  Source asset URLs and SHA-256 values are recorded in
-stream/sounds/README.md.  Do not redistribute them separately without checking
+The notification icon stream/sounds/discord_notify.png is an asset of Discord,
+Inc.  It is bundled for compatibility with the Discord client and is not covered
+by this repository's MIT license.  Provenance is recorded in
+stream/sounds/README.md.  Do not redistribute it separately without checking
 Discord's terms.

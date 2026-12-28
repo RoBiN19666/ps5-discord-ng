@@ -7,7 +7,6 @@
 #include "stream_json_util.h"
 #include "http_guard.h"
 #include "stream_view.h"
-#include "stream_sfx.h"
 #include "stream_log.h"
 #include "update_check.h"
 #include "version.h"
@@ -219,7 +218,6 @@ static void ov_load_cfg_locked(void) {
         }
     }
     fclose(fp);
-    stream_sfx_set_enabled(g_ov_sfx);
 }
 
 static void ov_load_cfg(void) {
@@ -1054,31 +1052,6 @@ static void handle_client(int cfd) {
             if ((unsigned char)*p < 0x20 || *p == 0x7f) *p = ' ';
         stream_gw_ack_vc_cmd(seq, ok, err);
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
-    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/sfx/test", 13) == 0) {
-        char cue[24] = {0};
-        parse_qstr(path, "cue", cue, sizeof(cue));
-        int id = -1;
-        if (strcmp(cue, "join") == 0) id = STREAM_SFX_JOIN;
-        else if (strcmp(cue, "leave") == 0) id = STREAM_SFX_LEAVE;
-        else if (strcmp(cue, "stream_start") == 0 || strcmp(cue, "start") == 0)
-            id = STREAM_SFX_STREAM_START;
-        else if (strcmp(cue, "stream_end") == 0 || strcmp(cue, "end") == 0)
-            id = STREAM_SFX_STREAM_END;
-        char resp[96];
-        int rlen = 0;
-        if (id < 0) {
-            rlen = snprintf(resp, sizeof(resp),
-                            "{\"ok\":false,\"error\":\"invalid_cue\"}");
-            send_json_snprintf(cfd, 400, resp, sizeof(resp), rlen);
-        } else if (!stream_sfx_enabled()) {
-            rlen = snprintf(resp, sizeof(resp),
-                            "{\"ok\":false,\"error\":\"sfx_disabled\"}");
-            send_json_snprintf(cfd, 409, resp, sizeof(resp), rlen);
-        } else {
-            stream_sfx_play(id);
-            rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"cue\":\"%s\"}", cue);
-            send_json_snprintf(cfd, 200, resp, sizeof(resp), rlen);
-        }
     } else if (strncmp(path, "/api/overlay", 12) == 0 && (path[12] == '\0' || path[12] == '?')) {
         int snap_enabled, snap_show_self, snap_chat, snap_sfx, snap_pip_enabled;
         int snap_volume, snap_muted, snap_pip_zoom, snap_pip_pan_x, snap_pip_pan_y;
@@ -1091,7 +1064,6 @@ static void handle_client(int cfd) {
             if (qparam_value(path, "chat"))    g_ov_chat = parse_qparam(path, "chat", 1) ? 1 : 0;
             if (qparam_value(path, "sfx")) {
                 g_ov_sfx = parse_qparam(path, "sfx", 1) ? 1 : 0;
-                stream_sfx_set_enabled(g_ov_sfx);
             }
             char pbuf[24] = {0};
             parse_qstr(path, "pos", pbuf, sizeof(pbuf));

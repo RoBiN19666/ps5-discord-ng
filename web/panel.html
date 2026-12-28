@@ -232,14 +232,6 @@ footer a:hover,.link:hover{color:var(--text)}
         <div><div class="t">Chat popups</div><div class="d">Show new messages from the voice channel's chat.</div></div>
         <span class="switch"><input type="checkbox" id="ovChat"><i></i></span>
       </label>
-      <label class="toggle">
-        <div><div class="t">Interface sounds</div><div class="d">Discord join/leave and stream start/stop cues on the PS5.</div></div>
-        <span class="switch"><input type="checkbox" id="ovSfx"><i></i></span>
-      </label>
-      <div class="field" style="margin-top:8px">
-        <button class="btn btn-quiet btn-sm" id="sfxTest" type="button">Test join sound</button>
-        <span id="sfxTestMsg" style="margin-left:8px;font-size:12px;color:var(--muted)"></span>
-      </div>
       <div class="field" style="margin-top:8px">
         <button class="btn btn-quiet btn-sm" id="notifTest" type="button">Test stream notification</button>
         <span id="notifTestMsg" style="margin-left:8px;font-size:12px;color:var(--muted)"></span>
@@ -612,7 +604,6 @@ async function loadOverlay() {
     $('ovEn').checked = !!o.enabled;
     $('ovSelf').checked = !!o.show_self;
     $('ovChat').checked = o.chat_toasts !== false;
-    $('ovSfx').checked = o.sfx !== false;
     $('ovPip').checked = o.pip_enabled !== false;
     if (o.pos) setCorner(o.pos);
     if (o.pip_pos) setPipCorner(o.pip_pos);
@@ -713,7 +704,6 @@ function renderPanPreview() {
 function saveOverlay() {
   post('/api/overlay?enabled=' + ($('ovEn').checked ? 1 : 0) + '&self=' + ($('ovSelf').checked ? 1 : 0) +
        '&chat=' + ($('ovChat').checked ? 1 : 0) + '&pos=' + encodeURIComponent(ovPos) +
-       '&sfx=' + ($('ovSfx').checked ? 1 : 0) +
        '&pip_enabled=' + ($('ovPip').checked ? 1 : 0) +
        '&pip_pos=' + encodeURIComponent(pipPos) + '&pip_size=' + encodeURIComponent($('pipSize').value) +
        '&pip_zoom=' + encodeURIComponent($('pipZoom').value) +
@@ -757,16 +747,6 @@ $('btnWatchStop').onclick = async () => {
   loadStreams();
   setTimeout(() => { $('btnWatchStop').disabled = false; }, 500);
 };
-$('sfxTest').onclick = async () => {
-  $('sfxTest').disabled = true;
-  let j = {};
-  try {
-    const r = await fetch('/api/sfx/test?cue=join', {method:'POST'});
-    j = await r.json();
-  } catch (e) {}
-  $('sfxTestMsg').textContent = j.ok ? 'Played' : (j.error || 'Failed');
-  setTimeout(() => { $('sfxTest').disabled = false; $('sfxTestMsg').textContent = ''; }, 1800);
-};
 $('notifTest').onclick = async () => {
   $('notifTest').disabled = true;
   let j = {};
@@ -777,7 +757,7 @@ $('notifTest').onclick = async () => {
   $('notifTestMsg').textContent = j.ok ? 'Sent' : 'No live stream';
   setTimeout(() => { $('notifTest').disabled = false; $('notifTestMsg').textContent = ''; }, 2200);
 };
-for (const id of ['ovEn', 'ovSelf', 'ovChat', 'ovSfx', 'ovPip']) $(id).onchange = saveOverlay;
+for (const id of ['ovEn', 'ovSelf', 'ovChat', 'ovPip']) $(id).onchange = saveOverlay;
 for (const c of document.querySelectorAll('#corners .corner')) c.onclick = () => { setCorner(c.dataset.pos); saveOverlay(); };
 for (const c of document.querySelectorAll('#pipCorners .corner')) c.onclick = () => { setPipCorner(c.dataset.pos); saveOverlay(); };
 $('pipSize').onchange = saveOverlay;

@@ -36,10 +36,6 @@ jobs:
           test -f third_party/edge264/LOCAL_PATCHES.md
           test -f licenses/GPL-3.0.txt
           test -f THIRD_PARTY_LICENSES.txt
-          test -f stream/sounds/user_join.pcm
-          test -f stream/sounds/user_leave.pcm
-          test -f stream/sounds/stream_started.pcm
-          test -f stream/sounds/stream_ended.pcm
           test -f stream/sounds/discord_notify.png
 
   mp4:
@@ -65,13 +61,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run H.264 depacketizer ASan fuzz test
         run: bash probes/run_h264_rx_tests.sh
-
-  sfx:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build and run SFX player host self-test
-        run: bash probes/run_sfx_tests.sh
 
   dave:
     runs-on: ubuntu-latest
