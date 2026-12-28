@@ -74,7 +74,7 @@ struct discord_ctx {
 
     /* Per-firmware WebSocket::state offset (0xe8 on 13.x, 0xc8 on 12.20) */
     uint32_t ws_state_off;       /* 0x4c0 */
-    uint32_t _pad;               /* 0x4c4 */
+    uint32_t self_update_seq;    /* 0x4c4: STREAM_UPDATE seen for self */
     /* SceDiscordDaemon eboot (NPXS40210): "Switching..." fix, see hook_set_active */
     uint64_t fn_set_active;      /* 0x4c8: DiscordDaemonCore::SetActive (original) */
     uint64_t fn_on_user_changed; /* 0x4d0: DiscordDaemonCore::OnUserChanged */
@@ -93,7 +93,7 @@ struct discord_ctx {
     uint64_t ws_big_buf;         /* 0x520: 8 MB RW recv buffer for Gateway WS READY */
     uint64_t ws_big_buf_sz;      /* 0x528: size of ws_big_buf in bytes */
     uint32_t cnt_ws_buf_bumped;  /* 0x530: Gateway WS sockets given ws_big_buf */
-    uint32_t _pad2;              /* 0x534 */
+    uint32_t self_viewer_ids_seq;/* 0x534: viewer_ids seen in self STREAM_UPDATE */
     uint64_t fn_audio_out_open;  /* 0x538: real sceAudioOutOpen */
     uint32_t voice_clips;        /* 0x540: 1 = clear RESTRICTED (0x10000) on VOICE port */
     uint32_t cnt_audio_unrestrict;/* 0x544: VOICE ports opened without RESTRICTED */
@@ -115,7 +115,7 @@ struct discord_ctx {
     uint32_t watch_delete_seq;   /* 0x730 */
     uint32_t watch_update_seq;   /* 0x734 */
     uint32_t watch_paused;       /* 0x738 */
-    uint32_t _pad_watch;         /* 0x73c */
+    uint32_t self_viewer_count;  /* 0x73c */
     char watch_delete_reason[64];/* 0x740 */
 };
 _Static_assert(offsetof(struct discord_ctx, watch_sc_seq) == 0x548, "watch_sc_seq offset");
@@ -123,14 +123,17 @@ _Static_assert(offsetof(struct discord_ctx, watch_key) == 0x550, "watch_key offs
 _Static_assert(offsetof(struct discord_ctx, watch_token) == 0x690, "watch_token offset");
 _Static_assert(offsetof(struct discord_ctx, self_user_id) == 0x710, "self_user_id offset");
 _Static_assert(offsetof(struct discord_ctx, watch_delete_seq) == 0x730, "watch_delete_seq offset");
+_Static_assert(offsetof(struct discord_ctx, self_viewer_count) == 0x73c, "self_viewer_count offset");
+_Static_assert(offsetof(struct discord_ctx, self_update_seq) == 0x4c4, "self_update_seq offset");
+_Static_assert(offsetof(struct discord_ctx, self_viewer_ids_seq) == 0x534, "self_viewer_ids_seq offset");
 _Static_assert(sizeof(struct discord_ctx) == 0x780, "discord_ctx watch block size");
 
 /* Pre-formatted web identity strings past the trampolines; must match DD_*_OFF in src/main.c */
-#define DD_WEB_PROPS_OFF     0x2200u
+#define DD_WEB_PROPS_OFF     0x2300u
 #define DD_WEB_PROPS_CAP     0x400u
-#define DD_WEB_B64_PROPS_OFF 0x2600u
+#define DD_WEB_B64_PROPS_OFF 0x2700u
 #define DD_WEB_B64_PROPS_CAP 0x400u
-#define DD_WEB_UA_OFF        0x2A00u
+#define DD_WEB_UA_OFF        0x2B00u
 #define DD_WEB_UA_CAP        0x200u
 
 __attribute__((section(".ctx"), used))
@@ -336,6 +339,42 @@ static void mirror_watch_event(const char *buf, size_t len) {
     }
 }
 
+static int raw_viewer_count(const char *buf, size_t len) {
+    const char *p = raw_find(buf, len, "\"viewer_ids\":[", 14);
+    if (!p) return -1;
+    p += 14;
+    int in_str = 0, esc = 0, count = 0;
+    for (; (size_t)(p - buf) < len; p++) {
+        char c = *p;
+        if (esc) { esc = 0; continue; }
+        if (in_str) {
+            if (c == '\\') esc = 1;
+            else if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') { in_str = 1; count++; continue; }
+        if (c == ']') break;
+    }
+    return count;
+}
+
+static void mirror_self_viewer_update(const char *buf, size_t len) {
+    if (len < 64) return;
+    if (!contains_at_bounds(buf, len, "\"t\":\"STREAM_UPDATE\"", 19)) return;
+    char key[160];
+    if (!raw_json_string(buf, len, "\"stream_key\":\"", 14, key, sizeof(key))) return;
+    int self = (g_ctx.sc_stream_key[0] && cave_str_eq(key, g_ctx.sc_stream_key)) ||
+               (g_ctx.self_user_id[0] && cave_key_owner_is(key, g_ctx.self_user_id));
+    if (!self) return;
+    if (g_ctx.watch_key[0] && cave_str_eq(key, g_ctx.watch_key)) return;
+    g_ctx.self_update_seq++;
+    int n = raw_viewer_count(buf, len);
+    if (n >= 0) {
+        g_ctx.self_viewer_count = (uint32_t)n;
+        g_ctx.self_viewer_ids_seq++;
+    }
+}
+
 static int should_strip_key(const char *k, size_t n) {
     /* Only strip independent bloat fields (keep channels for StartCall() lookup,
      * users/merged_members/merged_presences for libdiscord's parallel indexing). */
@@ -439,7 +478,10 @@ void hook_gw_on_msg(void *gw, const void *std_str) {
         uint64_t cap = *(const uint64_t *)(raw + 0x18);
         if (cap >= 0x10) {
             char *buf = *(char *const *)raw;
-            if (buf) mirror_watch_event(buf, (size_t)len);
+            if (buf) {
+                mirror_watch_event(buf, (size_t)len);
+                mirror_self_viewer_update(buf, (size_t)len);
+            }
             if (buf && len >= 4096 && is_ready_dispatch(buf, (size_t)len)) {
                 size_t new_len = strip_ready_json_inplace(buf, (size_t)len);
                 if (new_len < (size_t)len) {
@@ -504,6 +546,7 @@ void hook_on_stream_create(void *gw, const void *d) {
         cave_str_copy(g_ctx.sc_stream_key, sizeof(g_ctx.sc_stream_key), key);
         cave_str_copy(g_ctx.sc_rtc_server_id, sizeof(g_ctx.sc_rtc_server_id), srv);
         cave_str_copy(g_ctx.sc_rtc_channel_id, sizeof(g_ctx.sc_rtc_channel_id), ch);
+        g_ctx.self_viewer_count = 0;
         g_ctx.sc_seq++;
     }
 }

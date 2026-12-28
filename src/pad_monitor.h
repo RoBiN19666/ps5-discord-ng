@@ -20,12 +20,10 @@ uint32_t pad_monitor_ps_seq(void);
  * has not been closed by another PS press yet. */
 int pad_monitor_ps_menu_open(void);
 void pad_monitor_menu_clear(void);
-int pad_monitor_restart_control_center(void);
-int pad_monitor_launch_voice_overlay(void);
-int pad_monitor_launch_uri(const char *uri);
 
 /* Last raw button word seen, for diagnostics. */
 uint32_t pad_monitor_buttons(void);
+int pad_monitor_close_browser(void);
 
 #ifdef __cplusplus
 }

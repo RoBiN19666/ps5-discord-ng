@@ -613,34 +613,6 @@ static void handle_client(int cfd) {
         send_http(cfd, 204, "text/plain", "", 0);
     } else if (strcmp(path, "/api/noop") == 0) {
         send_http(cfd, 200, "application/json", "{}", 2);
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/overlay/launch") == 0) {
-        int rc = pad_monitor_launch_voice_overlay();
-        const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
-        send_http(cfd, rc == 0 ? 200 : 409, "application/json", body, strlen(body));
-        close(cfd);
-        return;
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/actioncards/restart") == 0) {
-        int rc = pad_monitor_restart_control_center();
-        const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
-        send_http(cfd, rc == 0 ? 200 : 409, "application/json", body, strlen(body));
-        close(cfd);
-        return;
-    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/notify/testlaunch", 22) == 0) {
-        char key[192] = {0}, mode[16] = {0}, token[32] = {0}, uri[320] = {0};
-        parse_qstr(path, "key", key, sizeof(key));
-        parse_qstr(path, "mode", mode, sizeof(mode));
-        if (!key[0] || stream_http_notify_token_create(key, token, sizeof(token)) != 0) {
-            send_http(cfd, 400, "application/json", "{\"ok\":false}", 12);
-            close(cfd);
-            return;
-        }
-        snprintf(uri, sizeof(uri), "psgm:play?id=NPXS40036&dng_t=%s&dng_mode=%s",
-                 token, strcmp(mode, "pip") == 0 ? "pip" : "full");
-        int rc = pad_monitor_launch_uri(uri);
-        const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
-        send_http(cfd, rc == 0 ? 200 : 409, "application/json", body, strlen(body));
-        close(cfd);
-        return;
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/notify/resend") == 0) {
         char key[192] = {0}, name[128] = {0};
         if (!stream_gw_get_current_stream(key, sizeof(key), name, sizeof(name))) {
@@ -724,6 +696,11 @@ static void handle_client(int cfd) {
             return;
         }
         slog("[notify] Watch action started stream key=%s sid=%u\n", key, sid);
+        /* The HTTP trampoline is only here because the PS5 firmware cannot
+         * launch the action-card bundle from a notification.  Once native
+         * playback is running, close the browser app so the user is left in
+         * the PS5 overlay instead of the browser. */
+        pad_monitor_close_browser();
         char page[4096];
         snprintf(page, sizeof(page),
             "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
@@ -739,7 +716,7 @@ static void handle_client(int cfd) {
             "<p>The stream is opening %s. Press the PS button to open Game Base; "
             "the stream stays active while you play.</p>"
             "<button onclick=\"window.close()\">Close</button></div>"
-            "<script>setTimeout(function(){try{window.close();}catch(e){}},1500);</script>",
+            "<script>setTimeout(function(){try{window.open(window.location.href,'_self').close();}catch(e){}try{window.close();}catch(e){}},700);</script>",
             ename, strcmp(want_mode, "full") == 0 ? "in full screen" : "in the PS5 PiP window");
         send_http(cfd, 200, "text/html; charset=utf-8", page, strlen(page));
         close(cfd);

@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdio>
 #include <deque>
 #include <new>
 #include <utility>
@@ -491,7 +492,21 @@ uint64_t now_ms() {
 /* Keep the ShellUI image pipeline light.  The overlay maps the JPEG to the
  * selected PiP box, so encoding at the displayed size avoids decoding and
  * retaining a much larger bitmap for every frame. */
-static constexpr uint64_t kPipFrameIntervalMs = 200;
+static uint64_t pip_frame_interval_ms() {
+    static std::atomic<uint64_t> cached{0};
+    uint64_t v = cached.load(std::memory_order_relaxed);
+    if (v) return v;
+    v = 200;
+    FILE *f = fopen("/data/discord-ng/pip_fps", "r");
+    if (f) {
+        int fps = 0;
+        if (fscanf(f, "%d", &fps) == 1 && fps >= 5 && fps <= 30)
+            v = (uint64_t)(1000 / fps);
+        fclose(f);
+    }
+    cached.store(v, std::memory_order_relaxed);
+    return v;
+}
 
 static void pip_jpeg_dimensions(int src_w, int src_h, int *w, int *h) {
     int max_w, max_h;
@@ -577,7 +592,7 @@ void sw_drain_frames(void) {
         if (!stream_http_pip_enabled()) continue;
         static uint64_t last_jpeg = 0;
         uint64_t t = now_ms();
-        if (last_jpeg && t - last_jpeg < kPipFrameIntervalMs) continue;
+        if (last_jpeg && t - last_jpeg < pip_frame_interval_ms()) continue;
         if (!fr.samples[0] || !fr.samples[1] || !fr.samples[2] ||
             fr.width_Y <= 0 || fr.height_Y <= 0 ||
             fr.stride_Y <= 0 || fr.stride_C <= 0) continue;
@@ -814,7 +829,7 @@ void *video_thread(void *) {
                 need_keyframe();
             } else if (stream_http_pip_enabled()) {
                 uint64_t t = now_ms();
-                if (!last_jpeg || t - last_jpeg >= kPipFrameIntervalMs) {
+                if (!last_jpeg || t - last_jpeg >= pip_frame_interval_ms()) {
                     last_jpeg = t;
                     present_picture(out, item.w, item.h);
                 }

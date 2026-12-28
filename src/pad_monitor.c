@@ -40,12 +40,6 @@ extern int sceLncUtilGetAppId(const char *titleId);
 extern int sceLncUtilIsAppLaunched(const char *titleId, bool *launched);
 extern int sceLncUtilGetAppTitleId(int32_t appId, char *titleId);
 extern int sceLncUtilKillApp(uint32_t appId);
-extern int sceShellCoreUtilRequestRebootApp(int32_t appId);
-typedef struct {
-    uint32_t option;
-    int32_t user_id;
-} shell_core_launch_by_uri_param_t;
-extern int sceShellCoreUtilLaunchByUri(const char *uri, const shell_core_launch_by_uri_param_t *param);
 
 #define PS_BUTTON_BIT 0x00010000u
 
@@ -130,37 +124,16 @@ static void probe_lnc_apps(void) {
     }
 }
 
-int pad_monitor_restart_control_center(void) {
+int pad_monitor_close_browser(void) {
     sceLncUtilInitialize();
-    int32_t id = sceLncUtilGetAppId("NPXS40036");
-    if (id < 0) id = 0x2007;
-    char title[16] = {0};
-    int rc = sceLncUtilGetAppTitleId(id, title);
-    if (rc != 0 || strcmp(title, "NPXS40036") != 0) {
-        slog("[lnc] restart action-cards refused id=%d title=%s rc=%d\n", id, title, rc);
+    int id = sceLncUtilGetAppId("NPXS40169");
+    if (id <= 0) {
+        slog("[lnc] browser app id unavailable (%d)\n", id);
         return -1;
     }
-    rc = sceShellCoreUtilRequestRebootApp(id);
-    slog("[lnc] request reboot action-cards id=%d rc=%d\n", id, rc);
-    if (rc != 0) {
-        rc = sceLncUtilKillApp((uint32_t)id);
-        slog("[lnc] kill action-cards id=%d rc=%d\n", id, rc);
-    }
+    int rc = sceLncUtilKillApp((uint32_t)id);
+    slog("[lnc] close browser id=%d rc=%d\n", id, rc);
     return rc;
-}
-
-int pad_monitor_launch_uri(const char *uri) {
-    shell_core_launch_by_uri_param_t param;
-    memset(&param, 0, sizeof(param));
-    param.option = 0;
-    param.user_id = -1;
-    int rc = sceShellCoreUtilLaunchByUri(uri, &param);
-    slog("[lnc] launch %s rc=%d opt=%u user=%d\n", uri, rc, param.option, param.user_id);
-    return rc;
-}
-
-int pad_monitor_launch_voice_overlay(void) {
-    return pad_monitor_launch_uri("psgm:play?id=NPXS40297");
 }
 
 static void *pad_thread(void *arg) {

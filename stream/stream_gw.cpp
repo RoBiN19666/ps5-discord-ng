@@ -644,7 +644,11 @@ struct dd_bridge_ctx {
     char ssu_token[128];         /* 0x440 */
 
     /* Fields added after the original 0x4c0 layout. */
-    uint8_t _pad_after_ssu[0x548 - 0x4c0];
+    uint8_t _pad_after_ssu_a[4];
+    uint32_t self_update_seq;     /* 0x4c4 */
+    uint8_t _pad_after_ssu_b[0x534 - 0x4c8];
+    uint32_t self_viewer_ids_seq; /* 0x534 */
+    uint8_t _pad_after_ssu_c[0x548 - 0x538];
     uint32_t watch_sc_seq;        /* 0x548 */
     uint32_t watch_ssu_seq;       /* 0x54c */
     char watch_key[128];          /* 0x550 */
@@ -656,7 +660,7 @@ struct dd_bridge_ctx {
     uint32_t watch_delete_seq;    /* 0x730 */
     uint32_t watch_update_seq;    /* 0x734 */
     uint32_t watch_paused;        /* 0x738 */
-    uint32_t _pad_watch;          /* 0x73c */
+    uint32_t self_viewer_count;   /* 0x73c */
     char watch_delete_reason[64]; /* 0x740 */
 };
 
@@ -665,6 +669,9 @@ static_assert(offsetof(dd_bridge_ctx, watch_token) == 0x690, "discord cave watch
 static_assert(offsetof(dd_bridge_ctx, watch_sc_seq) == 0x548, "discord cave watch sequence offset");
 static_assert(offsetof(dd_bridge_ctx, self_user_id) == 0x710, "discord cave self user offset");
 static_assert(offsetof(dd_bridge_ctx, watch_delete_seq) == 0x730, "discord cave watch delete offset");
+static_assert(offsetof(dd_bridge_ctx, self_viewer_count) == 0x73c, "discord cave self viewers offset");
+static_assert(offsetof(dd_bridge_ctx, self_update_seq) == 0x4c4, "discord cave self update seq offset");
+static_assert(offsetof(dd_bridge_ctx, self_viewer_ids_seq) == 0x534, "discord cave self viewer ids seq offset");
 static_assert(sizeof(dd_bridge_ctx) == 0x780, "discord cave watch block size");
 
 static int g_dd_pid = 0;
@@ -675,6 +682,9 @@ static uint32_t g_dd_last_watch_sc_seq = 0;
 static uint32_t g_dd_last_watch_ssu_seq = 0;
 static uint32_t g_dd_last_watch_delete_seq = 0;
 static uint32_t g_dd_last_watch_update_seq = 0;
+static uint32_t g_dd_last_self_viewers = 0;
+static uint32_t g_dd_last_self_update_seq = 0;
+static uint32_t g_dd_last_self_viewer_ids_seq = 0;
 
 static int bridge_read(dd_bridge_ctx *out) {
     if (g_dd_pid <= 0 || g_dd_cave == 0) return -1;
@@ -751,6 +761,7 @@ static void bridge_set_watch_key_locked(const std::string &key) {
     g_dd_last_watch_ssu_seq = 0;
     g_dd_last_watch_delete_seq = 0;
     g_dd_last_watch_update_seq = 0;
+    g_dd_last_self_viewers = 0;
 }
 
 static void bridge_write_self_user_locked(const char *uid) {
@@ -2252,6 +2263,25 @@ static void *main_gw_thread(void *arg) {
                                 slog("[bridge] watch STREAM_UPDATE paused=%u\n",
                                      (unsigned)bctx.watch_paused);
                         }
+                        if (bctx.self_viewer_count != g_dd_last_self_viewers) {
+                            g_dd_last_self_viewers = bctx.self_viewer_count;
+                            g_st.viewer_count = bctx.self_viewer_count;
+                            slog("[bridge] self STREAM_UPDATE viewers=%u\n",
+                                 (unsigned)bctx.self_viewer_count);
+                        }
+                        if (bctx.self_update_seq != g_dd_last_self_update_seq) {
+                            g_dd_last_self_update_seq = bctx.self_update_seq;
+                            slog("[bridge] self STREAM_UPDATE seen seq=%u viewers=%u viewer_ids=%u\n",
+                                 (unsigned)bctx.self_update_seq,
+                                 (unsigned)bctx.self_viewer_count,
+                                 (unsigned)bctx.self_viewer_ids_seq);
+                        }
+                        if (bctx.self_viewer_ids_seq != g_dd_last_self_viewer_ids_seq) {
+                            g_dd_last_self_viewer_ids_seq = bctx.self_viewer_ids_seq;
+                            slog("[bridge] self viewer_ids seq=%u count=%u\n",
+                                 (unsigned)bctx.self_viewer_ids_seq,
+                                 (unsigned)bctx.self_viewer_count);
+                        }
                     }
                 }
             }
@@ -2804,6 +2834,10 @@ static void *main_gw_thread(void *arg) {
                             std::string key = jstr(d, "stream_key");
                             pthread_mutex_lock(&g_mtx);
                             bool self = key.empty() || stream_key_is_self(key, g_st.user_id);
+                            slog("[gw] STREAM_UPDATE key=%s self=%d viewer_ids=%d\n",
+                                 key.c_str(), self ? 1 : 0,
+                                 (d.contains("viewer_ids") && d["viewer_ids"].is_array())
+                                     ? (int)d["viewer_ids"].size() : -1);
                             if (self && d.contains("viewer_ids") && d["viewer_ids"].is_array()) {
                                 g_st.viewer_count = (uint32_t)d["viewer_ids"].size();
                             }
@@ -2966,6 +3000,7 @@ extern "C" int stream_gw_start(void) {
     g_dd_last_watch_ssu_seq = 0;
     g_dd_last_watch_delete_seq = 0;
     g_dd_last_watch_update_seq = 0;
+    g_dd_last_self_viewers = 0;
     g_want_stream = 0;
     g_want_stop = 0;
     pthread_mutex_unlock(&g_mtx);
@@ -3150,8 +3185,9 @@ extern "C" void stream_gw_set_daemon_bridge(int dd_pid, uint64_t dd_cave) {
         g_dd_last_ssu_seq = 0;
         g_dd_last_watch_sc_seq = 0;
         g_dd_last_watch_ssu_seq = 0;
-        g_dd_last_watch_delete_seq = 0;
-        g_dd_last_watch_update_seq = 0;
+    g_dd_last_watch_delete_seq = 0;
+    g_dd_last_watch_update_seq = 0;
+    g_dd_last_self_viewers = 0;
         if (g_watch.active) {
             g_watch.error = 1;
             g_watch.error_msg = "Voice bridge stopped";

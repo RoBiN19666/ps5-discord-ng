@@ -43,11 +43,11 @@ int main() {
         check(view["actions"][0]["actionType"] == "DeepLink", "watch action type");
         check(view["actions"][0]["defaultFocus"] == true, "watch focus");
         check(view["actions"][0]["parameters"]["actionUrl"] ==
-                  "psgm:play?id=NPXS40036&dng_t=deadbeef&dng_mode=full",
+              "http://127.0.0.1:8099/api/notify/watch?t=deadbeef&mode=full",
               "watch action URL");
         check(view["actions"][1]["actionName"] == "Watch in PiP", "PiP action");
         check(view["actions"][1]["parameters"]["actionUrl"] ==
-                  "psgm:play?id=NPXS40036&dng_t=cafebabe&dng_mode=pip",
+              "http://127.0.0.1:8099/api/notify/watch?t=cafebabe&mode=pip",
               "PiP action URL");
         check(view["actions"][2]["actionName"] == "Open Discord", "open discord action");
         check(view["actions"][2]["parameters"]["actionUrl"] == "psgm:play?id=NPXS40036",

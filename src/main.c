@@ -802,16 +802,16 @@ static const struct fw_profile *select_fw_profile(void) {
 #define TRAMP_GET_AVAIL_OFF 0x0C00u
 #define TRAMP_SEND_TEXT_OFF 0x0C40u
 #define TRAMP_USERCTX_OFF   0x0C00u
-#define TRAMP_DD_GWSEND_OFF 0x2C00u
-#define TRAMP_DD_WSPOLL_OFF 0x2C40u
-#define TRAMP_DD_ONMSG_OFF  0x2C80u
+#define TRAMP_DD_GWSEND_OFF 0x2D00u
+#define TRAMP_DD_WSPOLL_OFF 0x2D40u
+#define TRAMP_DD_ONMSG_OFF  0x2D80u
 #define SH_WEB_PROPS_OFF     0x1000u
 #define SH_WEB_PROPS_CAP     0x0400u
-#define DD_WEB_PROPS_OFF     0x2200u
+#define DD_WEB_PROPS_OFF     0x2300u
 #define DD_WEB_PROPS_CAP     0x0400u
-#define DD_WEB_B64_PROPS_OFF 0x2600u
+#define DD_WEB_B64_PROPS_OFF 0x2700u
 #define DD_WEB_B64_PROPS_CAP 0x0400u
-#define DD_WEB_UA_OFF        0x2A00u
+#define DD_WEB_UA_OFF        0x2B00u
 #define DD_WEB_UA_CAP        0x0200u
 
 static void dlog(const char *fmt, ...) {
