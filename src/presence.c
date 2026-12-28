@@ -17,6 +17,7 @@ extern int sceKernelGetAppInfo(pid_t pid, void *info);
 #include <unistd.h>
 extern int sceKernelLoadStartModule(const char *path, size_t args, const void *argp,
                                     uint32_t flags, const void *opts, int *res);
+extern int sceShellCoreUtilIsImposeScreenOverlaid(void);
 
 static int json_extract_str_after(const char *p, const char *key, char *out, size_t cap) {
     char pat[64];
@@ -200,6 +201,12 @@ int presence_system_ui_overlaid(void) {
             get_status = (int (*)(void *))kernel_dynlib_resolve(
                 getpid(), (uint32_t)h, "rPo6tV8D9bM"); /* sceSystemServiceGetStatus */
     }
+    /* On the Home screen the system service status does not always report
+     * Control Center as an overlaid system UI (the user's stream can start
+     * straight from a notification, without opening the Discord action-card
+     * app that provides the AppState signal).  The ShellCore impose-screen
+     * flag is the fallback: it toggles when the PS menu is overlaid. */
+    if (sceShellCoreUtilIsImposeScreenOverlaid() == 1) return 1;
     if (!get_status) return -1;
     /* SceSystemServiceStatus begins with int32 eventNum, then
      * isSystemUiOverlaid at +4 and isInBackgroundExecution at +5. The record
