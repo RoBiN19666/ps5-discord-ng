@@ -210,6 +210,13 @@ static void ov_load_cfg_locked(void) {
         if (n >= 11) g_pip_zoom = zoom < 100 ? 100 : (zoom > 200 ? 200 : zoom);
         if (n >= 12) g_pip_pan_x = panx < -100 ? -100 : (panx > 100 ? 100 : panx);
         if (n >= 13) g_pip_pan_y = pany < -100 ? -100 : (pany > 100 ? 100 : pany);
+        {
+            int lim = g_pip_zoom - 100;
+            if (g_pip_pan_x < -lim) g_pip_pan_x = -lim;
+            if (g_pip_pan_x > lim) g_pip_pan_x = lim;
+            if (g_pip_pan_y < -lim) g_pip_pan_y = -lim;
+            if (g_pip_pan_y > lim) g_pip_pan_y = lim;
+        }
     }
     fclose(fp);
     stream_sfx_set_enabled(g_ov_sfx);
@@ -1128,6 +1135,13 @@ static void handle_client(int cfd) {
             }
             if (qparam_value(path, "muted")) {
                 g_stream_muted = parse_qparam(path, "muted", 0) ? 1 : 0;
+            }
+            {
+                int lim = g_pip_zoom - 100;
+                if (g_pip_pan_x < -lim) g_pip_pan_x = -lim;
+                if (g_pip_pan_x > lim) g_pip_pan_x = lim;
+                if (g_pip_pan_y < -lim) g_pip_pan_y = -lim;
+                if (g_pip_pan_y > lim) g_pip_pan_y = lim;
             }
             ov_save_cfg_locked();
         }
