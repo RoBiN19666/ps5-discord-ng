@@ -59,6 +59,8 @@ static char g_ov_pos[16] = "topRight";
 static char g_pip_pos[16] = "bottomRight";
 static char g_pip_size[16] = "medium";
 static int g_pip_zoom = 100;
+static int g_pip_pan_x = 0;
+static int g_pip_pan_y = 0;
 static volatile int g_pip_full = 0;
 static int g_pip_enabled = 1;
 static int g_stream_volume = 80;
@@ -180,8 +182,10 @@ static void ov_load_cfg_locked(void) {
     int vol = 80, mute = 0;
     int sfx = 1;
     int zoom = 100;
-    int n = fscanf(fp, "%d %d %15s %d %15s %15s %d %d %d %d %d",
-                   &en, &sl, pos, &ch, ppos, psize, &pipEn, &vol, &mute, &sfx, &zoom);
+    int panx = 0, pany = 0;
+    int n = fscanf(fp, "%d %d %15s %d %15s %15s %d %d %d %d %d %d %d",
+                   &en, &sl, pos, &ch, ppos, psize, &pipEn, &vol, &mute, &sfx, &zoom,
+                   &panx, &pany);
     if (n >= 2) {
         g_ov_enabled = en ? 1 : 0;
         g_ov_show_self = sl ? 1 : 0;
@@ -204,6 +208,8 @@ static void ov_load_cfg_locked(void) {
         if (n >= 9) g_stream_muted = mute ? 1 : 0;
         if (n >= 10) g_ov_sfx = sfx ? 1 : 0;
         if (n >= 11) g_pip_zoom = zoom < 100 ? 100 : (zoom > 200 ? 200 : zoom);
+        if (n >= 12) g_pip_pan_x = panx < -100 ? -100 : (panx > 100 ? 100 : panx);
+        if (n >= 13) g_pip_pan_y = pany < -100 ? -100 : (pany > 100 ? 100 : pany);
     }
     fclose(fp);
     stream_sfx_set_enabled(g_ov_sfx);
@@ -219,9 +225,9 @@ static void ov_load_cfg(void) {
 static void ov_save_cfg_locked(void) {
     FILE *fp = fopen("/data/discord-ng/overlay.cfg", "w");
     if (!fp) return;
-    fprintf(fp, "%d %d %s %d %s %s %d %d %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
+    fprintf(fp, "%d %d %s %d %s %s %d %d %d %d %d %d %d\n", g_ov_enabled, g_ov_show_self, g_ov_pos,
             g_ov_chat, g_pip_pos, g_pip_size, g_pip_enabled, g_stream_volume, g_stream_muted,
-            g_ov_sfx, g_pip_zoom);
+            g_ov_sfx, g_pip_zoom, g_pip_pan_x, g_pip_pan_y);
     fclose(fp);
 }
 
@@ -440,6 +446,15 @@ static uint32_t parse_qparam(const char *path, const char *key, uint32_t def) {
     return (end != p) ? v : def;
 }
 
+static int parse_qint(const char *path, const char *key, int def) {
+    const char *p = qparam_value(path, key);
+    if (!p) return def;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p) return def;
+    return (int)v;
+}
+
 static void parse_qstr(const char *path, const char *key, char *out, size_t cap) {
     out[0] = '\0';
     const char *p = qparam_value(path, key);
@@ -598,8 +613,30 @@ static void handle_client(int cfd) {
         send_http(cfd, 204, "text/plain", "", 0);
     } else if (strcmp(path, "/api/noop") == 0) {
         send_http(cfd, 200, "application/json", "{}", 2);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/overlay/launch") == 0) {
+        int rc = pad_monitor_launch_voice_overlay();
+        const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
+        send_http(cfd, rc == 0 ? 200 : 409, "application/json", body, strlen(body));
+        close(cfd);
+        return;
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/actioncards/restart") == 0) {
         int rc = pad_monitor_restart_control_center();
+        const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
+        send_http(cfd, rc == 0 ? 200 : 409, "application/json", body, strlen(body));
+        close(cfd);
+        return;
+    } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/notify/testlaunch", 22) == 0) {
+        char key[192] = {0}, mode[16] = {0}, token[32] = {0}, uri[320] = {0};
+        parse_qstr(path, "key", key, sizeof(key));
+        parse_qstr(path, "mode", mode, sizeof(mode));
+        if (!key[0] || stream_http_notify_token_create(key, token, sizeof(token)) != 0) {
+            send_http(cfd, 400, "application/json", "{\"ok\":false}", 12);
+            close(cfd);
+            return;
+        }
+        snprintf(uri, sizeof(uri), "psgm:play?id=NPXS40036&dng_t=%s&dng_mode=%s",
+                 token, strcmp(mode, "pip") == 0 ? "pip" : "full");
+        int rc = pad_monitor_launch_uri(uri);
         const char *body = rc == 0 ? "{\"ok\":true}" : "{\"ok\":false}";
         send_http(cfd, rc == 0 ? 200 : 409, "application/json", body, strlen(body));
         close(cfd);
@@ -1060,7 +1097,7 @@ static void handle_client(int cfd) {
         }
     } else if (strncmp(path, "/api/overlay", 12) == 0 && (path[12] == '\0' || path[12] == '?')) {
         int snap_enabled, snap_show_self, snap_chat, snap_sfx, snap_pip_enabled;
-        int snap_volume, snap_muted, snap_pip_zoom;
+        int snap_volume, snap_muted, snap_pip_zoom, snap_pip_pan_x, snap_pip_pan_y;
         char snap_pos[16], snap_pip_pos[16], snap_pip_size[16];
         pthread_mutex_lock(&g_cfg_mtx);
         ov_load_cfg_locked();
@@ -1100,6 +1137,14 @@ static void handle_client(int cfd) {
                 uint32_t v = parse_qparam(path, "pip_zoom", 100);
                 g_pip_zoom = v < 100 ? 100 : (v > 200 ? 200 : (int)v);
             }
+            if (qparam_value(path, "pip_pan_x")) {
+                int v = parse_qint(path, "pip_pan_x", 0);
+                g_pip_pan_x = v < -100 ? -100 : (v > 100 ? 100 : v);
+            }
+            if (qparam_value(path, "pip_pan_y")) {
+                int v = parse_qint(path, "pip_pan_y", 0);
+                g_pip_pan_y = v < -100 ? -100 : (v > 100 ? 100 : v);
+            }
             if (qparam_value(path, "volume")) {
                 uint32_t v = parse_qparam(path, "volume", 80);
                 g_stream_volume = v > 100 ? 100 : (int)v;
@@ -1117,6 +1162,8 @@ static void handle_client(int cfd) {
         snap_volume = g_stream_volume;
         snap_muted = g_stream_muted;
         snap_pip_zoom = g_pip_zoom;
+        snap_pip_pan_x = g_pip_pan_x;
+        snap_pip_pan_y = g_pip_pan_y;
         snprintf(snap_pos, sizeof(snap_pos), "%s", g_ov_pos);
         snprintf(snap_pip_pos, sizeof(snap_pip_pos), "%s", g_pip_pos);
         snprintf(snap_pip_size, sizeof(snap_pip_size), "%s", g_pip_size);
@@ -1141,6 +1188,7 @@ static void handle_client(int cfd) {
             "\"in_game\":%s,\"idle_opacity\":0.45,\"other_idle_opacity\":0.58,\"talk_opacity\":0.95,"
             "\"stream_state\":\"%s\",\"stream_paused\":%s,\"viewer_count\":%u,\"messages\":%s,\"live\":%s,"
             "\"pip_active\":%s,\"pip_enabled\":%s,\"pip_pos\":\"%s\",\"pip_size\":\"%s\",\"pip_zoom\":%d,"
+            "\"pip_pan_x\":%d,\"pip_pan_y\":%d,"
             "\"volume\":%d,\"muted\":%s,\"native_available\":%s,\"native_pip\":%s,"
             "\"native_audio\":%s,\"focus_seq\":%u,\"focus_app\":%u,\"game_app\":%u,"
             "\"system_ui\":%s,\"system_ui_known\":%s,\"system_ui_seen\":%s,"
@@ -1152,7 +1200,8 @@ static void handle_client(int cfd) {
             in_game ? "true" : "false",
             state_str(st.state), st.paused ? "true" : "false", st.viewer_count, msgs, live_json,
             stream_pip_is_fresh() ? "true" : "false", snap_pip_enabled ? "true" : "false",
-            snap_pip_pos, snap_pip_size, snap_pip_zoom, snap_volume, snap_muted ? "true" : "false",
+            snap_pip_pos, snap_pip_size, snap_pip_zoom, snap_pip_pan_x, snap_pip_pan_y,
+            snap_volume, snap_muted ? "true" : "false",
             stream_native_available() ? "true" : "false",
             stream_pip_native_active() ? "true" : "false",
             stream_native_audio_active() ? "true" : "false",

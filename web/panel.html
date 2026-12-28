@@ -280,6 +280,14 @@ footer a:hover,.link:hover{color:var(--text)}
         </select>
       </div>
       <div class="field">
+        <label class="lbl">Full screen pan <span style="font-weight:400;color:var(--muted)">· moves the zoomed image</span></label>
+        <label class="lbl" for="pipPanX" style="font-size:12px">X <span id="pipPanXVal">0%</span></label>
+        <input type="range" id="pipPanX" min="-100" max="100" step="5" value="0">
+        <label class="lbl" for="pipPanY" style="font-size:12px">Y <span id="pipPanYVal">0%</span></label>
+        <input type="range" id="pipPanY" min="-100" max="100" step="5" value="0">
+        <button class="btn btn-quiet btn-sm" id="pipViewReset" type="button">Reset view</button>
+      </div>
+      <div class="field">
         <label class="lbl" for="streamVol">Stream volume <span id="streamVolVal">80%</span></label>
         <input type="range" id="streamVol" min="0" max="100" step="1" value="80">
       </div>
@@ -602,6 +610,10 @@ async function loadOverlay() {
     if (o.pip_pos) setPipCorner(o.pip_pos);
     $('pipSize').value = o.pip_size || 'medium';
     $('pipZoom').value = String(o.pip_zoom || 100);
+    $('pipPanX').value = String(o.pip_pan_x || 0);
+    $('pipPanY').value = String(o.pip_pan_y || 0);
+    $('pipPanXVal').textContent = $('pipPanX').value + '%';
+    $('pipPanYVal').textContent = $('pipPanY').value + '%';
     const vol = (typeof o.volume === 'number') ? o.volume : 80;
     $('streamVol').value = vol;
     $('streamVolVal').textContent = vol + '%';
@@ -626,6 +638,8 @@ function saveOverlay() {
        '&pip_enabled=' + ($('ovPip').checked ? 1 : 0) +
        '&pip_pos=' + encodeURIComponent(pipPos) + '&pip_size=' + encodeURIComponent($('pipSize').value) +
        '&pip_zoom=' + encodeURIComponent($('pipZoom').value) +
+       '&pip_pan_x=' + encodeURIComponent($('pipPanX').value) +
+       '&pip_pan_y=' + encodeURIComponent($('pipPanY').value) +
        '&volume=' + encodeURIComponent($('streamVol').value) +
        '&muted=' + ($('streamMuted').checked ? 1 : 0));
 }
@@ -702,6 +716,18 @@ for (const c of document.querySelectorAll('#corners .corner')) c.onclick = () =>
 for (const c of document.querySelectorAll('#pipCorners .corner')) c.onclick = () => { setPipCorner(c.dataset.pos); saveOverlay(); };
 $('pipSize').onchange = saveOverlay;
 $('pipZoom').onchange = saveOverlay;
+$('pipPanX').oninput = () => { $('pipPanXVal').textContent = $('pipPanX').value + '%'; };
+$('pipPanY').oninput = () => { $('pipPanYVal').textContent = $('pipPanY').value + '%'; };
+$('pipPanX').onchange = saveOverlay;
+$('pipPanY').onchange = saveOverlay;
+$('pipViewReset').onclick = () => {
+  $('pipZoom').value = '100';
+  $('pipPanX').value = '0';
+  $('pipPanY').value = '0';
+  $('pipPanXVal').textContent = '0%';
+  $('pipPanYVal').textContent = '0%';
+  saveOverlay();
+};
 $('streamVol').oninput = () => { $('streamVolVal').textContent = $('streamVol').value + '%'; };
 $('streamVol').onchange = saveOverlay;
 $('streamMuted').onchange = saveOverlay;

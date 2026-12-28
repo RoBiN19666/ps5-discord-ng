@@ -1865,14 +1865,23 @@ int shell_reinstall_disabled = 0;
 int shell_crash_safe_mode = 0;
     uint32_t last_ident_seq = 0;
     struct shellui_gw_state last_shell_gw = {0};
-    /* If Hermes UI was freshly hooked (not already in vslot), request a coalesced
-     * SceShellUI restart via shellui_coord (3.5s sliding debounce / 10s max cap,
-     * single 1s warning toast) so all autoloaded payloads share one reload. */
+    /* Hermes UI changes are applied manually unless the opt-in marker
+     * /data/discord-ng/auto_reload_ui exists.  A coalesced restart can leave
+     * SceShellUI dead when it races a running game, so manual Reload PS5 UI
+     * (or a console reboot) is the safe default. */
     if ((hermes_ui_was_fresh() || hermes_ui_was_updated()) && shell_pid > 0) {
-        dlog("%s — queued coalesced SceShellUI restart (pid=%d)\n",
-             hermes_ui_was_fresh() ? "Fresh Hermes UI install" : "Updated Hermes UI prelude",
-             (int)shell_pid);
-        shellui_coord_request("ps5-discord-ng", shell_pid, 0, 0);
+        /* Automatic SceShellUI restarts can leave the console with no UI if
+         * they land while a game is running.  Manual Reload PS5 UI is the
+         * reliable path; opt in to the old behaviour with an empty marker. */
+        if (access("/data/discord-ng/auto_reload_ui", F_OK) == 0) {
+            dlog("%s — queued coalesced SceShellUI restart (pid=%d)\n",
+                 hermes_ui_was_fresh() ? "Fresh Hermes UI install" : "Updated Hermes UI prelude",
+                 (int)shell_pid);
+            shellui_coord_request("ps5-discord-ng", shell_pid, 0, 0);
+        } else {
+            dlog("%s — auto-restart disabled; apply with Reload PS5 UI or console reboot\n",
+                 hermes_ui_was_fresh() ? "Fresh Hermes UI install" : "Updated Hermes UI prelude");
+        }
     }
 
     for (;;) {

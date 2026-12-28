@@ -1,10 +1,55 @@
 # Аудит ps5-discord-ng (ветка с просмотром стримов)
 
-Дата: 27.12.2026
-База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 28j; версия `26.12.28j`.
+Дата: 28.12.2026
+База: `beba7ba` (upstream `main`), merge `3b58896` + изменения 28o; версия `26.12.28o`.
 Фокус: почему не работает просмотр Go Live друзей; дополнительно проверен весь изменённый код и связанные подсистемы.
 
 > Проверка выполнялась по исходникам, на хосте в WSL и на синтетических медиафайлах. Реального запуска на PS5 с Discord-аккаунтом не было, поэтому live-поведение Discord нельзя считать доказанным. Ниже отдельно отмечено, что проверено инструментами, а что требует проверки на консоли.
+
+## 28k–28o: панорама в web, безопасный reload и запуск overlay
+
+**28k** добавил кнопки Zoom/Pan в Stream Viewing, из-за чего `PRELUDE_AC`
+вырос до 21901 B, а `PRELUDE_OV` сдвинулся на 0x7000. После загрузки во
+время Tricky Towers автоматический перезапуск ShellUI выполнился, но новый
+ShellUI не поднялся — консоль осталась с чёрным экраном и потребовала
+полного ребута. Это подтвердило, что авто-перезапуск ShellUI нельзя
+оставлять включённым в обновлении prelude.
+
+**28l** вернул AC prelude к 19954 B и layout 0x6000, оставив панораму только
+в web-панели. **28m** сделал автоперезапуск ShellUI opt-in: по умолчанию он
+не выполняется, нужен маркер `/data/discord-ng/auto_reload_ui`. Ручной
+`POST /api/reload_shellui` на 28m отработал штатно (pid 59 -> 97),
+`Reinstalled into SceShellUI pid 97 OK`. **28n** добавляет native endpoint
+`/api/overlay/launch` (`sceShellCoreUtilLaunchByUri` с
+`psgm:play?id=NPXS40297`), но без активного голосового overlay приложение
+NPXS40297 не загрузилось и prelude не запросило: launch rc=0, патча
+`NPXS40297`/`ov prelude` в логе нет.
+
+**28o** добавляет диагностические `/api/overlay/launch` и
+`/api/notify/testlaunch` (создаёт watch-token и вызывает
+`psgm:play?id=NPXS40036&dng_t=...&dng_mode=...`). Проверка на 28o:
+launch вернул rc=0, но action-cards prelude не загрузился: в логе нет
+`NPXS40036`/`nm link`/`ac appstate`, `system_ui` остался false. Прямой
+`psgm:play` launch сам по себе не открыл Control Center в этом состоянии;
+для проверки нужен реальный notification action или живой голосовой
+контекст. Это не доказывает, что notification action не работает, но и не
+подтверждает автозапуск.
+
+Проверено на 28o:
+
+- `pip_pan_x/pip_pan_y` сохраняются в overlay config, отдаются в
+  `/api/overlay`; POST принимает отрицательные значения и клампит -100..100;
+- web-панель содержит X/Y-ползунки и **Reset view**, `check_js` проходит
+  (panel JS 18838 B);
+- `node scripts/check_js.mjs` — 5 embedded JS OK; `notify_json_selftest` ok;
+- сборка 28o: `OK -> out/ps5-discord-ng.elf (8401288 bytes)`, версия
+  `26.12.28o`.
+
+Не проверено: фактическое движение изображения в overlay (NPXS40297 не
+загружен без голосового участника/стрима), PS-меню поверх реального Full
+Screen, нативной автозапуск Watch после уведомления. F6/F12 остаются
+частично закрытыми: изоляции Edge264 в отдельном процессе и fuzz-стабильности
+декодера по-прежнему нет.
 
 ## 28j: Control Center AppState и нативная Linking
 
