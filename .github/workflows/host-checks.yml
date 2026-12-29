@@ -83,7 +83,8 @@ jobs:
           cd bssl
           git fetch --depth 1 https://github.com/google/boringssl.git e9c7cc6aa4d3b755410958b2b9432b3e1e770956
           git checkout FETCH_HEAD
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+            -DCMAKE_CXX_FLAGS="-Wno-error=stringop-overflow"
           cmake --build build --target crypto -j"$(nproc)"
       - name: Run RTP tests
         run: |

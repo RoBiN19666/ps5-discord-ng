@@ -28,7 +28,8 @@ cmake -S json -B "$BUILD/json" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$BUILD/json" --target install -j"$(nproc)" >/dev/null
 
 cmake -S boringssl -B "$BUILD/boringssl" -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$PREFIX" -DBUILD_TESTING=OFF >/dev/null
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" -DBUILD_TESTING=OFF \
+    -DCMAKE_CXX_FLAGS="-Wno-error=stringop-overflow" >/dev/null
 cmake --build "$BUILD/boringssl" --target crypto --target ssl --target bssl \
     -j"$(nproc)" >/dev/null
 cmake --install "$BUILD/boringssl" >/dev/null
