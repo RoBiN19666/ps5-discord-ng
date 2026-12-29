@@ -23,6 +23,10 @@ fetch mlspp     https://github.com/cisco/mlspp.git       1cc50a124a3bc4e143a787e
 fetch boringssl https://github.com/google/boringssl.git  e9c7cc6aa4d3b755410958b2b9432b3e1e770956
 fetch json      https://github.com/nlohmann/json.git     322063822f66533bb81ef8e938fd07e5f6394917
 
+# This pinned mlspp/libdave revision adds -Werror after CMAKE_CXX_FLAGS.
+# Keep the host dependency build compatible with newer GCC warning sets.
+sed -i 's/-Werror//g' mlspp/CMakeLists.txt libdave/cpp/CMakeLists.txt
+
 cmake -S json -B "$BUILD/json" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" -DJSON_BuildTests=OFF >/dev/null
 cmake --build "$BUILD/json" --target install -j"$(nproc)" >/dev/null
